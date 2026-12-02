@@ -47,40 +47,52 @@ export async function verifyCaptchaToken(
     };
   }
 
-  // Cloudflare Standard Dummy / Test Tokens for development & automated tests
-  if (cleanToken === '1x00000000000000000000AA' || cleanToken.startsWith('test_valid_captcha_')) {
-    usedCaptchaTokens.set(cleanToken, Date.now());
-    return { success: true };
-  }
-
-  if (cleanToken === '2x00000000000000000000AB' || cleanToken.startsWith('test_invalid_captcha_')) {
-    return {
-      success: false,
-      error: 'Security verification failed. Please try again.',
-    };
-  }
-
-  if (cleanToken === '3x00000000000000000000FF') {
-    return {
-      success: false,
-      error: 'The verification token has expired or is invalid. Please refresh the check.',
-    };
-  }
-
   const secretKey = process.env.CLOUDFLARE_TURNSTILE_SECRET_KEY;
 
-  // If secret key is not configured in environment (local dev mode fallback)
+  // Check Cloudflare Turnstile dummy/test bypasses ONLY outside production and when no real secret key is active
   if (!secretKey) {
-    // In local dev without secret key, accept any token with length > 10 and mark used
-    if (cleanToken.length >= 10) {
+    if (
+      cleanToken === '2x00000000000000000000AB' ||
+      cleanToken.startsWith('test_invalid_captcha_')
+    ) {
+      return {
+        success: false,
+        error: 'Security verification failed. Please try again.',
+      };
+    }
+
+    if (cleanToken === '3x00000000000000000000FF') {
+      return {
+        success: false,
+        error: 'The verification token has expired or is invalid. Please refresh the check.',
+      };
+    }
+
+    const turnstileSiteKey = process.env.NEXT_PUBLIC_CLOUDFLARE_TURNSTILE_SITE_KEY;
+    // Fail closed if Turnstile public widget is enabled without its server secret
+    if (turnstileSiteKey && process.env.NODE_ENV === 'production') {
+      return {
+        success: false,
+        error: 'CAPTCHA verification secret is not configured on the server.',
+      };
+    }
+
+    if (
+      cleanToken === '1x00000000000000000000AA' ||
+      cleanToken.startsWith('test_valid_captcha_') ||
+      (process.env.NODE_ENV !== 'production' && cleanToken.length >= 10)
+    ) {
       usedCaptchaTokens.set(cleanToken, Date.now());
       return { success: true };
     }
+
     return {
       success: false,
       error: 'Invalid verification token format.',
     };
   }
+
+  // Always verify against Cloudflare API when CLOUDFLARE_TURNSTILE_SECRET_KEY is set
 
   try {
     const formData = new URLSearchParams();

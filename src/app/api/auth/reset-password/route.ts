@@ -1,19 +1,30 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createAdminClient } from '@/lib/supabase/admin';
 import { verifyCaptchaToken } from '@/lib/security/captcha';
-import { checkRateLimit } from '@/lib/security/rate-limiter';
+import { consumeRateLimit, getClientIp } from '@/lib/security/rate-limiter';
 import { isValidE164Phone, normalizePhoneNumber } from '@/lib/security/phone-utils';
 import { dispatchRecoveryEmail } from '@/lib/security/recovery-email';
 import { getResetPasswordUrl } from '@/lib/config/app-url';
+import { readBoundedJsonBody } from '@/lib/security/request-guards';
+import { resetPasswordSchema } from '@/lib/security/query-validation';
 
 export const dynamic = 'force-dynamic';
 
 export async function POST(request: NextRequest) {
   try {
-    const body = await request.json();
-    const { method, identifier, country_code, captcha_token } = body;
+    const parsedBody = await readBoundedJsonBody(request, 64 * 1024);
+    if (!parsedBody.ok) return parsedBody.response;
 
-    const ip = request.headers.get('x-forwarded-for') || '127.0.0.1';
+    const validated = resetPasswordSchema.safeParse(parsedBody.data);
+    if (!validated.success) {
+      return NextResponse.json(
+        { error: 'Invalid password reset request payload.' },
+        { status: 400 }
+      );
+    }
+    const { method, identifier, country_code, captcha_token } = validated.data;
+
+    const ip = getClientIp(request);
 
     // 1. CAPTCHA verification
     const captchaCheck = await verifyCaptchaToken(captcha_token, ip);
@@ -24,14 +35,23 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // 2. Rate limiting (5 recovery requests per 15 minutes per IP)
-    const rateCheck = checkRateLimit(`pwd_reset:${ip}`, 5, 15 * 60 * 1000);
-    if (!rateCheck.allowed) {
+    // 2. Consume Rate Limits (5 recovery requests per 15 min per IP; 3 per 15 min per identifier)
+    const rateCheck = consumeRateLimit(`pwd_reset:${ip}`, 5, 15 * 60 * 1000);
+    const idNorm = typeof identifier === 'string' ? identifier.trim().toLowerCase() : '';
+    const idRateCheck = idNorm
+      ? consumeRateLimit(`pwd_reset:id:${idNorm}`, 3, 15 * 60 * 1000)
+      : { allowed: true as const, retryAfterSeconds: 0 };
+    if (!rateCheck.allowed || !idRateCheck.allowed) {
+      const waitSeconds = Math.max(
+        rateCheck.retryAfterSeconds || 0,
+        idRateCheck.retryAfterSeconds || 0,
+        60
+      );
       return NextResponse.json(
         {
-          error: `Too many password reset requests. Please wait ${rateCheck.retryAfterSeconds} seconds before trying again.`,
+          error: `Too many password reset requests. Please wait ${waitSeconds} seconds before trying again.`,
         },
-        { status: 429 }
+        { status: 429, headers: { 'Retry-After': String(waitSeconds) } }
       );
     }
 
@@ -44,7 +64,7 @@ export async function POST(request: NextRequest) {
       const email = identifier ? String(identifier).trim().toLowerCase() : '';
       const emailRegex = /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/;
 
-      if (!email || !emailRegex.test(email)) {
+      if (!email || email.length > 254 || !emailRegex.test(email)) {
         return NextResponse.json(
           { error: 'Please enter a valid email address.' },
           { status: 400 }
@@ -66,13 +86,13 @@ export async function POST(request: NextRequest) {
         // Enforce trusted canonical recovery URL: strictly https://dear-you-wine.vercel.app/reset-password for production
         const redirectUrl = getResetPasswordUrl(request);
 
-        // 1. Check account suspension in admin_users table (correct column: account_status)
+        // 1. Check account suspension in admin_users table using exact normalized equality match (no LIKE wildcard injection)
         let isSuspended = false;
         try {
           const { data: dbUser } = await supabaseAdmin
             .from('admin_users')
             .select('id, email, account_status')
-            .ilike('email', email)
+            .eq('email', email)
             .maybeSingle();
 
           if (dbUser && dbUser.account_status === 'suspended') {

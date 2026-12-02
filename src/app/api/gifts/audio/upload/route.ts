@@ -9,9 +9,26 @@ import {
   MAX_AUDIO_DURATION_SECONDS,
   validateAudioBufferMagicBytes,
 } from '@/lib/audio/audio-utils';
+import {
+  ALLOWED_AUDIO_EXTENSIONS,
+  sanitizeUploadFilename,
+} from '@/lib/security/file-security.mjs';
+import { resolveIsolatedStorageFilePath } from '@/lib/security/isolated-storage.mjs';
+import { withConcurrencySlot } from '@/lib/security/request-guards';
 import { MOCK_GIFTS } from '@/lib/mock-data';
 
 export const dynamic = 'force-dynamic';
+
+const PERMITTED_UPLOAD_AUDIO_MIMES = new Set([
+  '',
+  'audio/mpeg',
+  'audio/mp3',
+  'audio/mp4',
+  'audio/x-m4a',
+  'audio/m4a',
+  'audio/aac',
+  'application/octet-stream',
+]);
 
 /**
  * POST /api/gifts/audio/upload
@@ -30,16 +47,38 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    const slot = await withConcurrencySlot('audio-upload', 8, async () => {
+      return handleAuthenticatedAudioUpload(request, user);
+    });
+    return slot.ok ? slot.result : slot.response;
+  } catch (error: any) {
+    console.error('Audio upload error:', error);
+    return NextResponse.json(
+      { error: error.message || 'An unexpected error occurred during audio upload.' },
+      { status: 500 }
+    );
+  }
+}
+
+async function handleAuthenticatedAudioUpload(
+  request: NextRequest,
+  user: { id: string; email?: string; role: string }
+): Promise<NextResponse> {
+  try {
     // 2. Parse Multipart Form Data
     const formData = await request.formData();
-    const file = formData.get('file') as File | null;
-    const giftId = (formData.get('giftId') as string) || `gift-draft-${Date.now()}`;
+    const rawFile = formData.get('file');
+    const requestedGiftId = (formData.get('giftId') as string) || '';
+    const giftId = requestedGiftId && !requestedGiftId.startsWith('gift-draft-')
+      ? requestedGiftId.replace(/[^a-zA-Z0-9_-]/g, '')
+      : `gift-draft-${user.id}-${Date.now()}`;
     const reportedDuration = parseFloat((formData.get('duration') as string) || '0');
     const legalConfirmed = formData.get('legalConfirmed') === 'true';
 
-    if (!file) {
+    if (!rawFile || typeof rawFile === 'string' || typeof (rawFile as File).arrayBuffer !== 'function') {
       return NextResponse.json({ error: 'No audio file provided.' }, { status: 400 });
     }
+    const file = rawFile as File;
 
     // 3. Verify Mandatory Legal Rights Confirmation
     if (!legalConfirmed) {
@@ -52,7 +91,24 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // 4. Validate File Size
+    // 4. Server-Side Filename, Extension, MIME, Size & Duration Validation
+    const filenameCheck = sanitizeUploadFilename(file.name, ALLOWED_AUDIO_EXTENSIONS);
+    if (!filenameCheck.valid) {
+      return NextResponse.json({ error: filenameCheck.error }, { status: 400 });
+    }
+
+    const declaredMime = (file.type || '').split(';')[0].trim().toLowerCase();
+    if (!PERMITTED_UPLOAD_AUDIO_MIMES.has(declaredMime)) {
+      return NextResponse.json(
+        { error: `Disallowed file content type (${declaredMime}). Only MP3 and M4A audio files are permitted.` },
+        { status: 400 }
+      );
+    }
+
+    if (file.size < 12) {
+      return NextResponse.json({ error: 'Uploaded audio file is empty or truncated.' }, { status: 400 });
+    }
+
     if (file.size > MAX_AUDIO_FILE_SIZE_BYTES) {
       return NextResponse.json(
         {
@@ -63,68 +119,90 @@ export async function POST(request: NextRequest) {
     }
 
     // 5. Validate Reported Duration
-    if (reportedDuration > MAX_AUDIO_DURATION_SECONDS + 2) {
+    if (!Number.isFinite(reportedDuration) || reportedDuration < 0 || reportedDuration > MAX_AUDIO_DURATION_SECONDS + 2) {
       return NextResponse.json(
         {
-          error: `Audio duration (${Math.floor(reportedDuration / 60)}m ${Math.floor(reportedDuration % 60)}s) exceeds the maximum allowed limit of 5 minutes.`,
+          error: `Audio duration (${Math.floor(Math.max(0, reportedDuration) / 60)}m ${Math.floor(Math.max(0, reportedDuration) % 60)}s) exceeds the maximum allowed limit of 5 minutes.`,
         },
         { status: 400 }
       );
     }
 
-    // 6. Verify Ownership if giftId corresponds to an existing gift
-    if (giftId && !giftId.startsWith('gift-draft-')) {
-      try {
-        const supabaseAdmin = createAdminClient();
-        const { data: existingDbGift } = await supabaseAdmin
-          .from('gifts')
-          .select('id, owner_id')
-          .eq('id', giftId)
-          .maybeSingle();
+    // 6. Strict Ownership Check when uploading to a target giftId
+    if (!giftId.startsWith(`gift-draft-${user.id}-`)) {
+      let existingOwnerId: string | null | undefined = undefined;
+      let foundGift = false;
 
-        if (existingDbGift && existingDbGift.owner_id && existingDbGift.owner_id !== user.id && user.role !== 'developer') {
+      const memGift = Object.values(MOCK_GIFTS).find((g) => g.id === giftId);
+      if (memGift) {
+        foundGift = true;
+        existingOwnerId = memGift.owner_id;
+      } else {
+        try {
+          const supabaseAdmin = createAdminClient();
+          const { data: existingDbGift } = await supabaseAdmin
+            .from('gifts')
+            .select('id, owner_id')
+            .eq('id', giftId)
+            .maybeSingle();
+
+          if (existingDbGift) {
+            foundGift = true;
+            existingOwnerId = existingDbGift.owner_id;
+          }
+        } catch {}
+      }
+
+      // Deny-by-default if target gift belongs to someone else or does not exist (unless developer)
+      if (foundGift) {
+        if (existingOwnerId !== user.id && user.role !== 'developer') {
           return NextResponse.json(
             { error: 'Unauthorized. You do not own this gift record.' },
             { status: 403 }
           );
         }
-      } catch (err) {
-        // Fallback to checking memory repo
-        const memGift = Object.values(MOCK_GIFTS).find((g) => g.id === giftId);
-        if (memGift && memGift.owner_id && memGift.owner_id !== user.id && user.role !== 'developer') {
-          return NextResponse.json(
-            { error: 'Unauthorized. You do not own this gift record.' },
-            { status: 403 }
-          );
-        }
+      } else if (user.role !== 'developer') {
+        return NextResponse.json(
+          { error: 'Forbidden: Target gift record not found or unauthorized.' },
+          { status: 403 }
+        );
       }
     }
 
-    // 7. Read File Buffer and Validate Magic Bytes
+    // 7. Read File Buffer, Validate Real Magic Bytes & Scan for Malware / Polyglots
     const arrayBuffer = await file.arrayBuffer();
     const buffer = Buffer.from(arrayBuffer);
 
     const magicCheck = validateAudioBufferMagicBytes(buffer);
-    if (!magicCheck.valid) {
-      return NextResponse.json({ error: magicCheck.error }, { status: 400 });
+    if (!magicCheck.valid || !magicCheck.detectedFormat) {
+      return NextResponse.json({ error: magicCheck.error || 'Invalid audio signature.' }, { status: 400 });
     }
 
-    const safeExt = magicCheck.detectedFormat || 'mp3';
-    const cleanOrigName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
-    const uniqueFileId = crypto.randomUUID().substring(0, 8);
-    const storageFileName = `${Date.now()}-${uniqueFileId}.${safeExt}`;
+    // Reject spoofed extension mismatches (e.g., an MP3 renamed as malicious.m4a or vice versa)
+    if (magicCheck.detectedFormat !== filenameCheck.extension) {
+      return NextResponse.json(
+        {
+          error: `File extension (.${filenameCheck.extension}) does not match verified audio signature (${magicCheck.detectedFormat}).`,
+        },
+        { status: 400 }
+      );
+    }
+
+    const safeExt = magicCheck.detectedFormat;
+    const cleanOrigName = filenameCheck.cleanName;
+    const storageFileName = `${Date.now()}-${crypto.randomUUID()}.${safeExt}`;
     const storagePath = `gift-audio/${giftId}/${storageFileName}`;
 
     let resolvedPlaybackUrl: string | null = null;
 
-    // 8. Attempt Supabase Storage Upload
+    // 8. Attempt Private Supabase Storage Upload
     try {
       const supabaseAdmin = createAdminClient();
       const { error: uploadError } = await supabaseAdmin.storage
         .from('gifts')
         .upload(storagePath, buffer, {
           contentType: safeExt === 'm4a' ? 'audio/mp4' : 'audio/mpeg',
-          upsert: true,
+          upsert: false,
         });
 
       if (!uploadError) {
@@ -143,26 +221,29 @@ export async function POST(request: NextRequest) {
       console.warn('Storage connection note:', storageErr);
     }
 
-    // 9. Local Fallback Persistence if Supabase Storage is not connected
+    // 9. Isolated Non-Executable Local Fallback Persistence (strictly outside public/ webroot)
     if (!resolvedPlaybackUrl) {
-      const localUploadDir = path.join(process.cwd(), 'public', 'uploads', 'audio', giftId);
-      if (!fs.existsSync(localUploadDir)) {
-        fs.mkdirSync(localUploadDir, { recursive: true });
+      const isolatedFilePath = resolveIsolatedStorageFilePath(storagePath);
+      if (!isolatedFilePath) {
+        return NextResponse.json({ error: 'Invalid isolated storage path.' }, { status: 400 });
       }
-      const localFilePath = path.join(localUploadDir, storageFileName);
-      fs.writeFileSync(localFilePath, buffer);
-      resolvedPlaybackUrl = `/uploads/audio/${giftId}/${storageFileName}`;
+      fs.mkdirSync(path.dirname(isolatedFilePath), { recursive: true });
+      fs.writeFileSync(isolatedFilePath, buffer);
+      resolvedPlaybackUrl = `/api/gifts/audio/preview?path=${encodeURIComponent(storagePath)}`;
     }
 
-    return NextResponse.json({
-      success: true,
-      storage_path: storagePath,
-      filename: cleanOrigName,
-      duration: Math.round(reportedDuration || 180),
-      audio_url: resolvedPlaybackUrl,
-      format: safeExt,
-      size_bytes: file.size,
-    });
+    return NextResponse.json(
+      {
+        success: true,
+        storage_path: storagePath,
+        filename: cleanOrigName,
+        duration: Math.round(reportedDuration || 180),
+        audio_url: resolvedPlaybackUrl,
+        format: safeExt,
+        size_bytes: buffer.length,
+      },
+      { headers: { 'X-Content-Type-Options': 'nosniff' } }
+    );
   } catch (error: any) {
     console.error('Audio upload error:', error);
     return NextResponse.json(

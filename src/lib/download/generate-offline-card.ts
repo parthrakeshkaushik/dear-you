@@ -1,23 +1,16 @@
+import crypto from 'node:crypto';
 import { Gift } from '@/types/gift';
 import { THEME_PRESETS } from '@/config/themes';
 import { getScratchCardPalette } from '@/lib/theme/scratch-card-theme';
-
-/**
- * Escapes HTML characters to prevent XSS in generated offline HTML.
- */
-function escapeHtml(str?: string | null): string {
-  if (!str) return '';
-  return str
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#039;');
-}
+import {
+  escapeHtml,
+  sanitizeAssetUrl,
+  sanitizeCssColor,
+} from '@/lib/security/html-escape.mjs';
 
 /**
  * Generates a complete, self-contained standalone offline HTML package for a gift.
- * The recipient can open this HTML file directly in any desktop, tablet, or mobile browser without internet access.
+ * Context-aware output encoding, zero inline JS string interpolations, and SHA-256 CSP locked.
  */
 export function generateOfflineCardHtml(gift: Gift): string {
   const theme =
@@ -39,19 +32,21 @@ export function generateOfflineCardHtml(gift: Gift): string {
     themeConfig: gift.theme_config,
   });
 
+  const safeCoverUrl = sanitizeAssetUrl(gift.cover_image);
+  const safeMusicUrl = sanitizeAssetUrl(gift.music_url, { allowAudio: true });
   const isMusicEnabled =
     gift.music_enabled !== false &&
     gift.music_source !== 'none' &&
-    Boolean(gift.music_url);
+    Boolean(safeMusicUrl);
 
-  // Pre-render memories
+  // Pre-render memories cleanly without inline JS string interpolation
   const memories = gift.memories || [];
   const memoriesHtml = memories
-    .map((m, idx) => {
+    .map((m) => {
       const caption = escapeHtml(m.caption);
       const date = escapeHtml(m.memory_date);
       const style = m.frame_style || 'polaroid';
-      const imgSrc = escapeHtml(m.image_path);
+      const imgSrc = escapeHtml(sanitizeAssetUrl(m.image_path));
 
       let frameClass = 'frame-polaroid';
       if (style === 'vintage_wood') frameClass = 'frame-vintage';
@@ -61,7 +56,7 @@ export function generateOfflineCardHtml(gift: Gift): string {
       else if (style === 'minimal') frameClass = 'frame-minimal';
 
       return `
-        <div class="memory-card ${frameClass}" onclick="openLightbox('${imgSrc}', '${caption}', '${date}')">
+        <div class="memory-card ${frameClass}" data-lightbox-src="${imgSrc}" data-lightbox-caption="${caption}" data-lightbox-date="${date}">
           <div class="photo-container">
             <img src="${imgSrc}" alt="${caption}" loading="lazy" />
           </div>
@@ -101,7 +96,7 @@ export function generateOfflineCardHtml(gift: Gift): string {
           ${q.options
             .map(
               (o, oIdx) => `
-            <button class="quiz-opt" onclick="handleQuizAnswer(this, ${o.is_correct})">
+            <button class="quiz-opt" data-quiz-correct="${o.is_correct === true ? 'true' : 'false'}">
               <span>${String.fromCharCode(65 + oIdx)}.</span> ${escapeHtml(o.option_text)}
             </button>
           `
@@ -144,7 +139,7 @@ export function generateOfflineCardHtml(gift: Gift): string {
   const secretsHtml = secrets
     .map(
       (s, sIdx) => `
-      <div class="secret-card" onclick="this.classList.toggle('revealed')">
+      <div class="secret-card" data-secret-card="true">
         <div class="secret-cover">
           <span class="secret-icon">🔒</span>
           <h4>${escapeHtml(s.title || `Secret Note #${sIdx + 1}`)}</h4>
@@ -160,25 +155,171 @@ export function generateOfflineCardHtml(gift: Gift): string {
     )
     .join('\n');
 
+  const startSec = Number(gift.playback_start_time) || 0;
+  const endSec = Number(gift.playback_end_time) || 0;
+
+  const offlineScriptBody = `
+    function toggleGiftBox() {
+      var el = document.getElementById('gift-reveal');
+      if (!el) return;
+      el.style.display = el.style.display === 'block' ? 'none' : 'block';
+    }
+
+    function handleQuizAnswer(btn, isCorrect) {
+      var parent = btn.parentElement;
+      if (!parent) return;
+      var buttons = parent.querySelectorAll('.quiz-opt');
+      buttons.forEach(function(b) { b.classList.remove('correct', 'incorrect'); });
+      if (isCorrect) {
+        btn.classList.add('correct');
+      } else {
+        btn.classList.add('incorrect');
+      }
+    }
+
+    function openLightbox(src, caption, date) {
+      if (!src) return;
+      var modal = document.getElementById('lightbox');
+      var img = document.getElementById('lightbox-img');
+      var cap = document.getElementById('lightbox-caption');
+      if (!modal || !img || !cap) return;
+      img.setAttribute('src', src);
+      cap.textContent = (caption || '') + (date ? ' (' + date + ')' : '');
+      modal.classList.add('active');
+    }
+
+    function closeLightbox() {
+      var modal = document.getElementById('lightbox');
+      if (modal) modal.classList.remove('active');
+    }
+
+    var offlineStartTime = ${startSec};
+    var offlineEndTime = ${endSec};
+    var offlineAudio = document.getElementById('offline-audio');
+    if (offlineAudio) {
+      if (offlineStartTime > 0) {
+        offlineAudio.currentTime = offlineStartTime;
+      }
+      if (offlineEndTime > 0) {
+        offlineAudio.addEventListener('timeupdate', function() {
+          if (offlineAudio.currentTime >= offlineEndTime) {
+            offlineAudio.currentTime = offlineStartTime;
+          }
+        });
+      }
+    }
+
+    function toggleOfflineMusic() {
+      var audio = document.getElementById('offline-audio');
+      var btn = document.getElementById('music-toggle-btn');
+      var icon = document.getElementById('music-icon');
+      var text = document.getElementById('music-text');
+      if (!audio || !btn) return;
+
+      if (audio.paused) {
+        if (offlineStartTime > 0 && (audio.currentTime < offlineStartTime || (offlineEndTime > 0 && audio.currentTime >= offlineEndTime))) {
+          audio.currentTime = offlineStartTime;
+        }
+        audio.play().then(function() {
+          btn.classList.add('playing');
+          if (icon) icon.textContent = '⏸';
+          if (text) text.textContent = 'Pause Music';
+        }).catch(function(err) {
+          console.warn('Playback error:', err);
+        });
+      } else {
+        audio.pause();
+        btn.classList.remove('playing');
+        if (icon) icon.textContent = '🎵';
+        if (text) text.textContent = btn.getAttribute('data-play-label') || 'Play Background Music';
+      }
+    }
+
+    document.addEventListener('DOMContentLoaded', function() {
+      var journeyBtn = document.getElementById('journey-start-btn');
+      if (journeyBtn) {
+        journeyBtn.addEventListener('click', function() {
+          var target = document.getElementById('journey-start');
+          if (target) target.scrollIntoView({ behavior: 'smooth' });
+        });
+      }
+      var musicBtn = document.getElementById('music-toggle-btn');
+      if (musicBtn) {
+        musicBtn.addEventListener('click', toggleOfflineMusic);
+      }
+      var boxTrigger = document.getElementById('gift-box-trigger');
+      if (boxTrigger) {
+        boxTrigger.addEventListener('click', toggleGiftBox);
+      }
+      var scratchEl = document.getElementById('scratch-card-box');
+      if (scratchEl) {
+        scratchEl.addEventListener('click', function() {
+          scratchEl.classList.add('scratched');
+        });
+      }
+      var lightboxEl = document.getElementById('lightbox');
+      if (lightboxEl) {
+        lightboxEl.addEventListener('click', closeLightbox);
+      }
+      document.querySelectorAll('[data-lightbox-src]').forEach(function(card) {
+        card.addEventListener('click', function() {
+          openLightbox(
+            card.getAttribute('data-lightbox-src'),
+            card.getAttribute('data-lightbox-caption'),
+            card.getAttribute('data-lightbox-date')
+          );
+        });
+      });
+      document.querySelectorAll('[data-quiz-correct]').forEach(function(opt) {
+        opt.addEventListener('click', function() {
+          handleQuizAnswer(opt, opt.getAttribute('data-quiz-correct') === 'true');
+        });
+      });
+      document.querySelectorAll('[data-secret-card]').forEach(function(sec) {
+        sec.addEventListener('click', function() {
+          sec.classList.toggle('revealed');
+        });
+      });
+    });
+  `;
+
+  const offlineScriptHash = crypto
+    .createHash('sha256')
+    .update(offlineScriptBody, 'utf8')
+    .digest('base64');
+
+  const safeBg = sanitizeCssColor(colors.background, '#FAF8F5');
+  const safeText = sanitizeCssColor(colors.text, '#1A1625');
+  const safePrimary = sanitizeCssColor(colors.primary, '#7C3AED');
+  const safeSecondary = sanitizeCssColor(colors.secondary, '#A78BFA');
+  const safeAccent = sanitizeCssColor(colors.accent, '#DDD6FE');
+  const safeSurface = sanitizeCssColor(colors.surface, '#FFFFFF');
+  const safeBorder = sanitizeCssColor(colors.border, '#E5E7EB');
+  const safeMuted = sanitizeCssColor(colors.muted, '#6B7280');
+  const safeScratchBg = sanitizeCssColor(scratchPalette.revealBg, '#FFFDF5');
+  const safeScratchText = sanitizeCssColor(scratchPalette.textColor, '#2E1065');
+  const safeScratchBorder = sanitizeCssColor(scratchPalette.revealBorder, '#DDD6FE');
+
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self' data: blob:; script-src 'sha256-${offlineScriptHash}'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob: https:; media-src 'self' data: blob: https:; object-src 'none'; base-uri 'self'; form-action 'none';" />
   <title>${recipientName} — ${giftTitle} | Offline Keepsake</title>
   <style>
     /* Google Fonts with robust fallback fonts */
     @import url('https://fonts.googleapis.com/css2?family=Playfair+Display:ital,wght@0,400;0,600;1,400&family=Inter:wght@300;400;500;600&family=Caveat:wght@400;600&display=swap');
 
     :root {
-      --bg: ${colors.background};
-      --text: ${colors.text};
-      --primary: ${colors.primary};
-      --secondary: ${colors.secondary};
-      --accent: ${colors.accent};
-      --surface: ${colors.surface};
-      --border: ${colors.border};
-      --muted: ${colors.muted};
+      --bg: ${safeBg};
+      --text: ${safeText};
+      --primary: ${safePrimary};
+      --secondary: ${safeSecondary};
+      --accent: ${safeAccent};
+      --surface: ${safeSurface};
+      --border: ${safeBorder};
+      --muted: ${safeMuted};
       --font-serif: 'Playfair Display', Georgia, serif;
       --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
       --font-handwriting: 'Caveat', 'Brush Script MT', cursive;
@@ -386,9 +527,9 @@ export function generateOfflineCardHtml(gift: Gift): string {
       font-size: 22px;
       font-weight: 600;
       line-height: 1.6;
-      background: ${scratchPalette.revealBg};
-      color: ${scratchPalette.textColor};
-      border: 1px solid ${scratchPalette.revealBorder};
+      background: ${safeScratchBg};
+      color: ${safeScratchText};
+      border: 1px solid ${safeScratchBorder};
       border-radius: 18px;
       padding: 28px 24px;
       box-shadow: inset 0 2px 4px rgba(0,0,0,0.04);
@@ -746,22 +887,22 @@ export function generateOfflineCardHtml(gift: Gift): string {
       <h1 class="hero-title">${welcomeHeading}</h1>
       <p class="hero-message">${welcomeMessage}</p>
 
-      ${gift.cover_image ? `
+      ${safeCoverUrl ? `
         <div class="hero-cover-wrapper">
-          <img src="${escapeHtml(gift.cover_image)}" alt="Keepsake Cover" class="hero-cover-img" />
+          <img src="${escapeHtml(safeCoverUrl)}" alt="Keepsake Cover" class="hero-cover-img" />
         </div>
       ` : ''}
 
       ${isMusicEnabled ? `
         <div class="offline-music-widget">
-          <audio id="offline-audio" ${gift.loop_enabled !== false ? 'loop' : ''} src="${escapeHtml(gift.music_url || '')}"></audio>
-          <button id="music-toggle-btn" class="music-toggle-btn" onclick="toggleOfflineMusic()">
+          <audio id="offline-audio" ${gift.loop_enabled !== false ? 'loop' : ''} src="${escapeHtml(safeMusicUrl)}"></audio>
+          <button id="music-toggle-btn" class="music-toggle-btn" data-play-label="Play &quot;${escapeHtml(gift.music_title || 'Background Music')}&quot;">
             <span id="music-icon">🎵</span> <span id="music-text">Play "${escapeHtml(gift.music_title || 'Background Music')}"</span>
           </button>
         </div>
       ` : ''}
 
-      <button class="btn-journey" onclick="document.getElementById('journey-start').scrollIntoView({ behavior: 'smooth' })">
+      <button id="journey-start-btn" class="btn-journey">
         <span>✨ Explore Your Gift</span>
       </button>
     </header>
@@ -775,7 +916,7 @@ export function generateOfflineCardHtml(gift: Gift): string {
         <h2 class="section-title">Tap the Gift Box</h2>
       </div>
       <div class="gift-box-interactive">
-        <div class="gift-box-icon" onclick="toggleGiftBox()">🎁</div>
+        <div id="gift-box-trigger" class="gift-box-icon">🎁</div>
         <p style="font-size: 12px; color: var(--muted); margin-top: 8px;">Tap to unwrap</p>
         <div id="gift-reveal" class="gift-message-reveal">
           <p>"${giftBoxMessage}"</p>
@@ -815,12 +956,12 @@ export function generateOfflineCardHtml(gift: Gift): string {
         <span class="section-subtitle">A Playful Mystery</span>
         <h2 class="section-title">Golden Scratch Card</h2>
       </div>
-      <div class="scratch-container" onclick="this.classList.add('scratched')">
+      <div id="scratch-card-box" class="scratch-container">
         <div class="scratch-cover">
           <span>✨ Click to scratch and reveal your secret note ✨</span>
         </div>
         <div class="scratch-hidden-content">
-          <p style="color: ${scratchPalette.textColor};">&ldquo;${scratchMessage}&rdquo;</p>
+          <p style="color: ${safeScratchText};">&ldquo;${scratchMessage}&rdquo;</p>
         </div>
       </div>
     </section>
@@ -886,88 +1027,13 @@ export function generateOfflineCardHtml(gift: Gift): string {
   </div>
 
   <!-- Photo Lightbox Modal -->
-  <div id="lightbox" class="lightbox-modal" onclick="closeLightbox()">
+  <div id="lightbox" class="lightbox-modal">
     <span class="lightbox-close">&times;</span>
     <img id="lightbox-img" class="lightbox-img" src="" alt="" />
     <p id="lightbox-caption" class="lightbox-caption"></p>
   </div>
 
-  <script>
-    function toggleGiftBox() {
-      const el = document.getElementById('gift-reveal');
-      if (el.style.display === 'block') {
-        el.style.display = 'none';
-      } else {
-        el.style.display = 'block';
-      }
-    }
-
-    function handleQuizAnswer(btn, isCorrect) {
-      const parent = btn.parentElement;
-      const buttons = parent.querySelectorAll('.quiz-opt');
-      buttons.forEach(b => b.classList.remove('correct', 'incorrect'));
-      if (isCorrect) {
-        btn.classList.add('correct');
-      } else {
-        btn.classList.add('incorrect');
-      }
-    }
-
-    function openLightbox(src, caption, date) {
-      const modal = document.getElementById('lightbox');
-      const img = document.getElementById('lightbox-img');
-      const cap = document.getElementById('lightbox-caption');
-      img.src = src;
-      cap.innerText = caption + (date ? ' (' + date + ')' : '');
-      modal.classList.add('active');
-    }
-
-    function closeLightbox() {
-      document.getElementById('lightbox').classList.remove('active');
-    }
-
-    var offlineStartTime = ${Number(gift.playback_start_time) || 0};
-    var offlineEndTime = ${Number(gift.playback_end_time) || 0};
-    var offlineAudio = document.getElementById('offline-audio');
-    if (offlineAudio) {
-      if (offlineStartTime > 0) {
-        offlineAudio.currentTime = offlineStartTime;
-      }
-      if (offlineEndTime > 0) {
-        offlineAudio.addEventListener('timeupdate', function() {
-          if (offlineAudio.currentTime >= offlineEndTime) {
-            offlineAudio.currentTime = offlineStartTime;
-          }
-        });
-      }
-    }
-
-    function toggleOfflineMusic() {
-      var audio = document.getElementById('offline-audio');
-      var btn = document.getElementById('music-toggle-btn');
-      var icon = document.getElementById('music-icon');
-      var text = document.getElementById('music-text');
-      if (!audio) return;
-
-      if (audio.paused) {
-        if (offlineStartTime > 0 && (audio.currentTime < offlineStartTime || (offlineEndTime > 0 && audio.currentTime >= offlineEndTime))) {
-          audio.currentTime = offlineStartTime;
-        }
-        audio.play().then(function() {
-          btn.classList.add('playing');
-          if (icon) icon.innerText = '⏸';
-          if (text) text.innerText = 'Pause Music';
-        }).catch(function(err) {
-          console.warn('Playback error:', err);
-        });
-      } else {
-        audio.pause();
-        btn.classList.remove('playing');
-        if (icon) icon.innerText = '🎵';
-        if (text) text.innerText = 'Play "${escapeHtml(gift.music_title || 'Background Music')}"';
-      }
-    }
-  </script>
+  <script>${offlineScriptBody}</script>
 </body>
 </html>
 `;

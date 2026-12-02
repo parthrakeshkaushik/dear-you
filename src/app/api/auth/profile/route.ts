@@ -1,103 +1,50 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { createServerClient } from '@supabase/ssr';
 import { createAdminClient } from '@/lib/supabase/admin';
 import {
-  verifySessionExpiryToken,
-  SESSION_COOKIE_NAME,
-} from '@/lib/auth/persistent-session';
-import { isAuthorizedDeveloperEmail } from '@/lib/auth/roles';
+  resolveAuthenticatedUserFromRequest,
+  verifyDeveloperRole,
+  findDisallowedPrivilegedFields,
+} from '@/lib/auth/roles';
 
 export const dynamic = 'force-dynamic';
 
-/**
- * Extracts authenticated user identity from session cookies, Supabase SSR cookies, or authorization header.
- */
-async function getAuthenticatedUser(request: NextRequest): Promise<{
-  userId: string;
-  sessionEmail?: string;
-  sessionRole?: string;
-} | null> {
-  // 1. Check custom persistent session cookie
-  const sessionCookie = request.cookies.get(SESSION_COOKIE_NAME)?.value;
-  if (sessionCookie) {
-    try {
-      const check = await verifySessionExpiryToken(sessionCookie);
-      if (check.valid && check.userId) {
-        return {
-          userId: check.userId,
-          sessionEmail: check.email,
-          sessionRole: check.role,
-        };
-      }
-    } catch {}
-  }
-
-  // 2. Check Supabase SSR session cookies via createServerClient
-  try {
-    const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || 'https://placeholder.supabase.co';
-    const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || 'placeholder-anon-key';
-
-    const supabase = createServerClient(supabaseUrl, supabaseAnonKey, {
-      cookies: {
-        getAll() {
-          return request.cookies.getAll();
-        },
-      },
-    });
-
-    const {
-      data: { user },
-    } = await supabase.auth.getUser();
-
-    if (user?.id) {
-      const email = user.email || '';
-      const isDev = isAuthorizedDeveloperEmail(email) || user.app_metadata?.role === 'developer';
-      return {
-        userId: user.id,
-        sessionEmail: email,
-        sessionRole: isDev ? 'developer' : (user.app_metadata?.role || 'creator'),
-      };
-    }
-  } catch (ssrErr) {
-    // Non-blocking fallback
-  }
-
-  // 3. Check Authorization Bearer header
-  const authHeader = request.headers.get('authorization');
-  if (authHeader?.startsWith('Bearer ')) {
-    const token = authHeader.replace('Bearer ', '');
-    try {
-      const supabaseAdmin = createAdminClient();
-      const {
-        data: { user },
-      } = await supabaseAdmin.auth.getUser(token);
-      if (user?.id) {
-        const email = user.email || '';
-        const isDev = isAuthorizedDeveloperEmail(email) || user.app_metadata?.role === 'developer';
-        return {
-          userId: user.id,
-          sessionEmail: email,
-          sessionRole: isDev ? 'developer' : (user.app_metadata?.role || 'creator'),
-        };
-      }
-    } catch {
-      // Non-blocking
-    }
-  }
-
-  return null;
-}
+const RESTRICTED_PROFILE_FIELDS = [
+  'role',
+  'account_status',
+  'accountStatus',
+  'accountType',
+  'isDeveloper',
+  'isAdmin',
+  'is_super_admin',
+  'app_metadata',
+  'user_metadata',
+  'email_verified',
+  'phone_verified',
+  'registration_method',
+  'permissions',
+  'suspended_at',
+  'suspension_reason',
+  'id',
+  'userId',
+] as const;
 
 /**
  * GET /api/auth/profile
  * Returns the currently authenticated user's genuine profile details.
- * Strictly uses authenticated Supabase/database session as the source of truth.
+ * Strictly uses server-verified session, suspension status, and role verification.
  */
 export async function GET(request: NextRequest) {
   try {
-    const auth = await getAuthenticatedUser(request);
+    const authUser = await resolveAuthenticatedUserFromRequest(request);
 
-    if (!auth || !auth.userId) {
+    if (authUser.suspended) {
+      return NextResponse.json(
+        { error: 'Account suspended. Contact platform support.' },
+        { status: 403 }
+      );
+    }
+
+    if (!authUser.authenticated || !authUser.userId) {
       return NextResponse.json(
         { error: 'Unauthorized: Please sign in to view your profile.' },
         { status: 401 }
@@ -105,7 +52,7 @@ export async function GET(request: NextRequest) {
     }
 
     const supabaseAdmin = createAdminClient();
-    const userId = auth.userId;
+    const userId = authUser.userId;
 
     // 1. Fetch from admin_users profile table
     const { data: dbUser } = await supabaseAdmin
@@ -115,18 +62,18 @@ export async function GET(request: NextRequest) {
       .maybeSingle();
 
     // 2. Fetch from Supabase Auth identity
-    let authUser: any = null;
+    let authIdentity: any = null;
     try {
       const { data } = await supabaseAdmin.auth.admin.getUserById(userId);
-      authUser = data?.user || null;
+      authIdentity = data?.user || null;
     } catch (authLookupErr) {
       console.warn('Supabase Auth user lookup note:', authLookupErr);
     }
 
     const email = (
       dbUser?.email ||
-      authUser?.email ||
-      auth.sessionEmail ||
+      authIdentity?.email ||
+      authUser.email ||
       ''
     ).toLowerCase().trim();
 
@@ -137,25 +84,29 @@ export async function GET(request: NextRequest) {
       );
     }
 
-    const isDeveloper =
-      isAuthorizedDeveloperEmail(email) ||
-      dbUser?.role === 'developer' ||
-      authUser?.app_metadata?.role === 'developer' ||
-      auth.sessionRole === 'developer';
+    if (dbUser?.account_status === 'suspended') {
+      return NextResponse.json(
+        { error: 'Account suspended. Contact platform support.' },
+        { status: 403 }
+      );
+    }
+
+    const devCheck = await verifyDeveloperRole({ userId, email });
+    const isDeveloper = devCheck.isDeveloper;
 
     const displayName =
       dbUser?.display_name ||
-      authUser?.user_metadata?.display_name ||
-      authUser?.user_metadata?.full_name ||
-      authUser?.user_metadata?.name ||
+      authIdentity?.user_metadata?.display_name ||
+      authIdentity?.user_metadata?.full_name ||
+      authIdentity?.user_metadata?.name ||
       null;
 
     const avatarUrl =
-      authUser?.user_metadata?.avatar_url ||
-      authUser?.user_metadata?.picture ||
+      authIdentity?.user_metadata?.avatar_url ||
+      authIdentity?.user_metadata?.picture ||
       null;
 
-    const createdAt = dbUser?.created_at || authUser?.created_at || null;
+    const createdAt = dbUser?.created_at || authIdentity?.created_at || null;
 
     return NextResponse.json({
       success: true,
@@ -182,13 +133,20 @@ export async function GET(request: NextRequest) {
 /**
  * PUT /api/auth/profile
  * Updates the user's editable profile information (Full Name / Display Name).
- * Email modification is prohibited here — email changes must follow Supabase's secure verification flow.
+ * Rejects email tampering and any attempt to modify privileged role/status fields.
  */
 export async function PUT(request: NextRequest) {
   try {
-    const auth = await getAuthenticatedUser(request);
+    const authUser = await resolveAuthenticatedUserFromRequest(request);
 
-    if (!auth || !auth.userId) {
+    if (authUser.suspended) {
+      return NextResponse.json(
+        { error: 'Account suspended. Profile updates are denied.' },
+        { status: 403 }
+      );
+    }
+
+    if (!authUser.authenticated || !authUser.userId) {
       return NextResponse.json(
         { error: 'Unauthorized: Please sign in to update profile.' },
         { status: 401 }
@@ -199,13 +157,22 @@ export async function PUT(request: NextRequest) {
     const { displayName, email: attemptedEmailChange } = body;
 
     // Disallow arbitrary email tampering
-    if (attemptedEmailChange) {
+    if (attemptedEmailChange !== undefined) {
       return NextResponse.json(
         {
           error:
             'Authenticated email address cannot be changed directly. Please use the secure email change and verification procedure.',
         },
         { status: 400 }
+      );
+    }
+
+    // Explicitly block modification of privileged or immutable fields (role, account_status, verification flags)
+    const disallowed = findDisallowedPrivilegedFields(body, RESTRICTED_PROFILE_FIELDS);
+    if (disallowed.length > 0) {
+      return NextResponse.json(
+        { error: 'Forbidden: Privileged account fields cannot be modified through profile updates.' },
+        { status: 403 }
       );
     }
 
@@ -225,22 +192,25 @@ export async function PUT(request: NextRequest) {
     }
 
     const supabaseAdmin = createAdminClient();
-    const userId = auth.userId;
+    const userId = authUser.userId;
 
-    // 1. Update admin_users record
+    // 1. Update only safe editable display_name column in admin_users
     const { error: dbErr } = await supabaseAdmin
       .from('admin_users')
       .update({ display_name: trimmedName })
       .eq('id', userId);
 
     if (dbErr) {
-      console.warn('admin_users update note:', dbErr);
+      console.warn('admin_users update note:', dbErr.message);
     }
 
-    // 2. Update Supabase Auth metadata
+    // 2. Preserve existing user_metadata while updating display_name only (never app_metadata)
     try {
+      const { data: existingAuth } = await supabaseAdmin.auth.admin.getUserById(userId);
+      const existingMeta = existingAuth?.user?.user_metadata || {};
       await supabaseAdmin.auth.admin.updateUserById(userId, {
         user_metadata: {
+          ...existingMeta,
           display_name: trimmedName,
           full_name: trimmedName,
         },

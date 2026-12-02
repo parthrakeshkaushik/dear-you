@@ -1,5 +1,5 @@
 import { createBrowserClient } from '@supabase/ssr';
-import { DURATION_COOKIE_NAME, DEFAULT_SESSION_DAYS } from '@/lib/auth/persistent-session';
+import { DURATION_COOKIE_NAME, DEFAULT_SESSION_DAYS } from '@/lib/auth/session-constants';
 
 let browserClientInstance: ReturnType<typeof createBrowserClient> | null = null;
 

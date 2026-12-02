@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getAuthenticatedDeveloper, logDeveloperAction } from '@/lib/auth/roles';
 import { createAdminClient } from '@/lib/supabase/admin';
+import { isValidUuid } from '@/lib/security/path-and-url';
 
 export async function GET(request: NextRequest) {
   const authCheck = await getAuthenticatedDeveloper(request);
@@ -41,8 +42,34 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    const body = await request.json();
+    const body = await request.json().catch(() => ({}));
     const { actionType, targetUserId, targetGiftId, details } = body;
+
+    if (typeof actionType !== 'string' || !/^[a-z0-9_]{2,64}$/i.test(actionType)) {
+      return NextResponse.json(
+        { error: 'Valid actionType identifier is required.' },
+        { status: 400 }
+      );
+    }
+
+    if (targetUserId !== undefined && targetUserId !== null && !isValidUuid(String(targetUserId))) {
+      return NextResponse.json(
+        { error: 'Invalid targetUserId format.' },
+        { status: 400 }
+      );
+    }
+
+    if (
+      targetGiftId !== undefined &&
+      targetGiftId !== null &&
+      !isValidUuid(String(targetGiftId)) &&
+      !/^[a-zA-Z0-9_-]{1,120}$/.test(String(targetGiftId))
+    ) {
+      return NextResponse.json(
+        { error: 'Invalid targetGiftId format.' },
+        { status: 400 }
+      );
+    }
 
     await logDeveloperAction({
       developerId: authCheck.userId,
@@ -50,7 +77,7 @@ export async function POST(request: NextRequest) {
       actionType,
       targetUserId,
       targetGiftId,
-      details,
+      details: details && typeof details === 'object' ? details : undefined,
     });
 
     return NextResponse.json({ success: true });

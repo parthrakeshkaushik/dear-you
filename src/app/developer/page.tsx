@@ -307,11 +307,11 @@ export default function DeveloperOverviewPage() {
                     No recent administrative audit records.
                   </div>
                 ) : (
-                  auditLogs.slice(0, 4).map((log) => {
+                  auditLogs.slice(0, 4).map((log, idx) => {
                     const actionLabel = (log.action_type || 'SYSTEM_ACTION').replace(/_/g, ' ');
                     return (
                       <div
-                        key={log.id || Math.random()}
+                        key={log.id || `audit-log-${idx}`}
                         className="p-3 rounded-xl bg-black/30 border border-white/5 text-xs space-y-1 font-mono"
                       >
                         <div className="flex items-center justify-between">
@@ -366,7 +366,7 @@ export default function DeveloperOverviewPage() {
               </div>
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-                {gifts.map((gift) => {
+                {gifts.map((gift, idx) => {
                   const creatorName = gift.owner_name || 'Creator';
                   const creatorEmail = gift.owner_email ? ` (${gift.owner_email})` : '';
                   const statusLabel = (gift.status || 'draft').toUpperCase();
@@ -378,7 +378,7 @@ export default function DeveloperOverviewPage() {
 
                   return (
                     <div
-                      key={gift.id || gift.slug || Math.random()}
+                      key={gift.id || gift.slug || `gift-card-${idx}`}
                       className="p-5 rounded-2xl bg-[#0F172A] border border-white/10 shadow-sm flex flex-col justify-between hover:border-indigo-500/50 transition-colors"
                     >
                       <div>

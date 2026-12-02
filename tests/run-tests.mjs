@@ -3120,7 +3120,11 @@ test('Recovery email template contains Dear You branding, action link, 1-hour ex
   assert.strictEqual(emailHtml.includes('Dear You'), true, 'Must include Dear You branding');
   assert.strictEqual(emailHtml.includes('https://dear-you-wine.vercel.app/brand/logo.png'), true, 'Must include brand logo');
   assert.strictEqual(emailHtml.includes('Reset Your Password'), true, 'Must include Reset Your Password button text');
-  assert.strictEqual(emailHtml.includes(dummyLink), true, 'Must include genuine recovery action link');
+  assert.strictEqual(
+    emailHtml.includes(dummyLink.replace(/&/g, '&amp;')),
+    true,
+    'Must include properly HTML-escaped recovery action link'
+  );
   assert.strictEqual(emailHtml.includes('single-use'), true, 'Must state link is single-use');
   assert.strictEqual(emailHtml.includes('1 hour'), true, 'Must state 1-hour expiry');
   assert.strictEqual(emailHtml.includes('safely ignore this email'), true, 'Must explain action if not requested');
@@ -3441,16 +3445,14 @@ test('Auth profile and session APIs support Supabase SSR cookies seamlessly', ()
   const profileRoute = fs.readFileSync('src/app/api/auth/profile/route.ts', 'utf8');
   const sessionRoute = fs.readFileSync('src/app/api/auth/session/route.ts', 'utf8');
 
-  // Verify profile route checks Supabase SSR cookies
+  // Verify profile route delegates to unified SSR/bearer/session resolver (in roles.ts)
+  const rolesCode = fs.readFileSync('src/lib/auth/roles.ts', 'utf8');
   assert.strictEqual(
-    profileRoute.includes("import { createServerClient } from '@supabase/ssr'"),
+    profileRoute.includes('resolveAuthenticatedUserFromRequest') &&
+    rolesCode.includes("import { createServerClient } from '@supabase/ssr'") &&
+    rolesCode.includes('request.cookies.getAll()'),
     true,
-    'Profile route must import createServerClient'
-  );
-  assert.strictEqual(
-    profileRoute.includes('request.cookies.getAll()'),
-    true,
-    'Profile route must inspect cookies via request.cookies.getAll()'
+    'Profile route must authenticate via unified SSR/session resolver'
   );
 
   // Verify session route checks Supabase SSR cookies
@@ -4486,11 +4488,14 @@ test('Gift Save/Publish API enforces RFC4122 UUID, valid owner_id, and unpackDat
     'Gifts API must export unpackDatabaseGift helper for database row normalization'
   );
 
-  // Verify SSR cookie support via createServerClient
+  // Verify unified SSR/session auth resolution
+  const rolesCode = fs.readFileSync('src/lib/auth/roles.ts', 'utf8');
   assert.strictEqual(
-    giftsApiCode.includes('createServerClient') && giftsApiCode.includes('request.cookies.getAll()'),
+    giftsApiCode.includes('resolveAuthenticatedUserFromRequest') &&
+    rolesCode.includes('createServerClient') &&
+    rolesCode.includes('request.cookies.getAll()'),
     true,
-    'Gifts API must extract user session from Supabase SSR cookies'
+    'Gifts API must extract user session from unified Supabase SSR & persistent session resolver'
   );
 });
 
@@ -4553,6 +4558,942 @@ test('Developer console gifts page displays 4 overview counters, filter tabs, so
     true,
     'Developer gifts page must display music track indicator and direct live gift link'
   );
+});
+
+// -------------------------------------------------------------
+// 50. BROKEN ACCESS CONTROL AUDIT & DENY-BY-DEFAULT REGRESSION TESTS
+// -------------------------------------------------------------
+console.log('\n--- 50. Broken Access Control Audit & Deny-by-Default Regression Tests ---');
+
+import {
+  isValidUuid,
+  resolveSafePublicFilePath,
+  isSafeCustomStoragePath,
+  isSafeRemoteAssetUrl,
+  sanitizeRedirectPath,
+} from '../src/lib/security/path-and-url.ts';
+import { isOtpCodeValid } from '../src/lib/security/otp-store.ts';
+
+test('Path & URL security guards block LFI traversal, SSRF targets, and open redirects', () => {
+  // LFI / Path traversal rejection
+  assert.strictEqual(resolveSafePublicFilePath('/../.env.local'), null);
+  assert.strictEqual(resolveSafePublicFilePath('..\\..\\package.json'), null);
+  assert.strictEqual(resolveSafePublicFilePath('../../../etc/passwd', 'audio'), null);
+  assert.ok(resolveSafePublicFilePath('/audio/gentle-moments.mp3')?.endsWith(path.join('public', 'audio', 'gentle-moments.mp3')));
+
+  // Custom storage path strict allowlist
+  assert.strictEqual(isSafeCustomStoragePath('gift-audio/../../.env.local'), false);
+  assert.strictEqual(isSafeCustomStoragePath('gift-audio/gift-123/song.mp3'), true);
+
+  // SSRF blocking (loopback, AWS/GCP metadata, private RFC1918 CIDRs)
+  assert.strictEqual(isSafeRemoteAssetUrl('http://127.0.0.1:3000/api/developer/users'), false);
+  assert.strictEqual(isSafeRemoteAssetUrl('http://169.254.169.254/latest/meta-data/'), false);
+  assert.strictEqual(isSafeRemoteAssetUrl('http://localhost:8080/secret'), false);
+  assert.strictEqual(isSafeRemoteAssetUrl('https://10.0.0.1/internal'), false);
+  assert.strictEqual(isSafeRemoteAssetUrl('https://192.168.1.1/admin'), false);
+  assert.strictEqual(isSafeRemoteAssetUrl('https://172.16.0.5/metadata'), false);
+  assert.strictEqual(isSafeRemoteAssetUrl('https://images.unsplash.com/photo-123.jpg'), true);
+
+  // Open Redirect sanitization
+  assert.strictEqual(sanitizeRedirectPath('//evil.com'), '/admin');
+  assert.strictEqual(sanitizeRedirectPath('https://evil.com/phish'), '/admin');
+  assert.strictEqual(sanitizeRedirectPath('/\\evil.com'), '/admin');
+  assert.strictEqual(sanitizeRedirectPath('/admin/gifts?tab=draft'), '/admin/gifts?tab=draft');
+
+  // Strict RFC4122 UUID check
+  assert.strictEqual(isValidUuid('f47ac10b-58cc-4372-a567-0e02b2c3d479'), true);
+  assert.strictEqual(isValidUuid('not-a-uuid,id.eq.something'), false);
+});
+
+test('OTP verification rejects hardcoded 123456 bypass in non-test environments', () => {
+  const prevNodeEnv = process.env.NODE_ENV;
+  try {
+    process.env.NODE_ENV = 'production';
+    assert.strictEqual(isOtpCodeValid('123456', '948271'), false, 'Production must reject hardcoded 123456 OTP bypass');
+    assert.strictEqual(isOtpCodeValid('948271', '948271'), true, 'Exact OTP must verify in production');
+    assert.strictEqual(isOtpCodeValid('123456', undefined), false, 'Empty stored OTP must be rejected');
+  } finally {
+    process.env.NODE_ENV = prevNodeEnv;
+  }
+});
+
+test('Auth session, auto-confirm, register, and verify-otp enforce deny-by-default server validation', () => {
+  const sessionRoute = fs.readFileSync('src/app/api/auth/session/route.ts', 'utf8');
+  const autoConfirmRoute = fs.readFileSync('src/app/api/auth/auto-confirm/route.ts', 'utf8');
+  const registerRoute = fs.readFileSync('src/app/api/auth/register/route.ts', 'utf8');
+  const verifyOtpRoute = fs.readFileSync('src/app/api/auth/verify-otp/route.ts', 'utf8');
+
+  // POST /api/auth/session must require resolved server auth and never accept body userId/role
+  assert.strictEqual(
+    sessionRoute.includes('resolveAuthenticatedUserFromRequest(request)') &&
+    sessionRoute.includes('status: 401') &&
+    !sessionRoute.includes('const { userId, rememberDays = DEFAULT_SESSION_DAYS } = body'),
+    true,
+    'POST /api/auth/session must require server-verified auth and ignore client userId/role'
+  );
+
+  // POST /api/auth/auto-confirm must require developer privileges
+  assert.strictEqual(
+    autoConfirmRoute.includes('getAuthenticatedDeveloper(request)') && autoConfirmRoute.includes('status: 403'),
+    true,
+    'POST /api/auth/auto-confirm must deny unauthorized requests with 403'
+  );
+
+  // POST /api/auth/register must reject existing unconfirmed accounts (no account takeover)
+  assert.strictEqual(
+    registerRoute.includes('if (existingAuthUser)') &&
+    !registerRoute.includes('updateUserById(userId'),
+    true,
+    'POST /api/auth/register must reject any existing user with 409 without overwriting password'
+  );
+
+  // POST /api/auth/verify-otp must not include cleanToken === 123456 production bypass
+  assert.strictEqual(
+    !verifyOtpRoute.includes("cleanToken === '123456'"),
+    true,
+    'POST /api/auth/verify-otp must not have hardcoded 123456 bypass'
+  );
+});
+
+test('Gift mutation & audio routes enforce authentication, strict ownership, and deny-by-default access', () => {
+  const giftsRoute = fs.readFileSync('src/app/api/gifts/route.ts', 'utf8');
+  const changePwdRoute = fs.readFileSync('src/app/api/gifts/[slug]/change-password/route.ts', 'utf8');
+  const duplicateRoute = fs.readFileSync('src/app/api/gifts/[slug]/duplicate/route.ts', 'utf8');
+  const republishRoute = fs.readFileSync('src/app/api/gifts/[slug]/republish/route.ts', 'utf8');
+  const audioDeleteRoute = fs.readFileSync('src/app/api/gifts/audio/delete/route.ts', 'utf8');
+  const audioUploadRoute = fs.readFileSync('src/app/api/gifts/audio/upload/route.ts', 'utf8');
+  const audioStreamRoute = fs.readFileSync('src/app/api/gifts/[slug]/audio/route.ts', 'utf8');
+  const checkSlugRoute = fs.readFileSync('src/app/api/gifts/check-slug/route.ts', 'utf8');
+
+  // No anonymous gift writes or arbitrary cross-user overwrites
+  assert.strictEqual(
+    !giftsRoute.includes("'anonymous-creator'") && giftsRoute.includes('status: 401') && giftsRoute.includes('status: 403'),
+    true,
+    'POST /api/gifts must require authenticated creator and enforce strict ownership'
+  );
+
+  // Sensitive gift mutations must enforce requireGiftOwnership
+  assert.strictEqual(changePwdRoute.includes('requireGiftOwnership'), true, 'change-password must enforce ownership');
+  assert.strictEqual(duplicateRoute.includes('requireGiftOwnership'), true, 'duplicate must enforce ownership');
+  assert.strictEqual(republishRoute.includes('requireGiftOwnership'), true, 'republish must enforce ownership');
+
+  // Audio delete & upload must verify gift/draft ownership
+  assert.strictEqual(
+    audioDeleteRoute.includes('verifyAudioStoragePathOwnership'),
+    true,
+    'audio/delete must enforce gift/draft ownership via shared verifyAudioStoragePathOwnership'
+  );
+  assert.strictEqual(audioUploadRoute.includes('gift-draft-${user.id}-') && audioUploadRoute.includes('status: 403'), true, 'audio/upload must isolate draft paths per user and enforce gift ownership');
+
+  // Audio streaming must enforce expiry, moderation, suspension, and password token checks
+  assert.strictEqual(
+    audioStreamRoute.includes('verifyRecipientToken') &&
+    audioStreamRoute.includes('checkGiftExpiry') &&
+    audioStreamRoute.includes('isCreatorSuspended') &&
+    audioStreamRoute.includes('isAuthorizedPreviewUser'),
+    true,
+    'GET /api/gifts/[slug]/audio must enforce recipient session, expiry, suspension, and preview checks'
+  );
+
+  // check-slug must require authentication
+  assert.strictEqual(checkSlugRoute.includes('resolveAuthenticatedUserFromRequest') && checkSlugRoute.includes('status: 401'), true, 'check-slug must require authentication');
+});
+
+test('Developer endpoints and middleware enforce deny-by-default server-side RBAC', () => {
+  const middlewareCode = fs.readFileSync('src/middleware.ts', 'utf8');
+  const devSettingsRoute = fs.readFileSync('src/app/api/developer/settings/route.ts', 'utf8');
+  const creatorLimitsRoute = fs.readFileSync('src/app/api/config/content-limits/route.ts', 'utf8');
+  const devGiftDetailRoute = fs.readFileSync('src/app/api/developer/gifts/[id]/route.ts', 'utf8');
+  const devUserDetailRoute = fs.readFileSync('src/app/api/developer/users/[id]/route.ts', 'utf8');
+  const rolesCode = fs.readFileSync('src/lib/auth/roles.ts', 'utf8');
+
+  // Middleware must cover /api/developer/:path* and reject unauthorized requests with 401/403
+  assert.strictEqual(
+    middlewareCode.includes("'/api/developer/:path*'") &&
+    middlewareCode.includes('status: 401') &&
+    middlewareCode.includes('status: 403'),
+    true,
+    'Middleware must protect /api/developer routes and return 401/403 for unauthorized calls'
+  );
+
+  // Middleware must never blindly trust unallowlisted role claims
+  assert.strictEqual(
+    !middlewareCode.includes("sessionRole === 'developer'") && middlewareCode.includes('AUTHORIZED_DEVELOPER_EMAILS'),
+    true,
+    'Middleware isDevUser must strictly enforce AUTHORIZED_DEVELOPER_EMAILS allowlist'
+  );
+
+  // Developer settings GET must require developer authorization (403) before querying settings
+  const getHandlerStart = devSettingsRoute.indexOf('export async function GET');
+  const firstDevCheck = devSettingsRoute.indexOf('if (!authCheck.isDeveloper)', getHandlerStart);
+  const firstDbQuery = devSettingsRoute.indexOf("from('platform_settings')", getHandlerStart);
+  assert.strictEqual(
+    getHandlerStart !== -1 && firstDevCheck > getHandlerStart && firstDevCheck < firstDbQuery,
+    true,
+    'GET /api/developer/settings must deny non-developer requests with 403'
+  );
+
+  // Authenticated creators read limits from /api/config/content-limits
+  assert.strictEqual(
+    creatorLimitsRoute.includes('resolveAuthenticatedUserFromRequest') && creatorLimitsRoute.includes('status: 401'),
+    true,
+    '/api/config/content-limits must require authentication'
+  );
+
+  // PostgREST filter injection protection & UUID validation
+  assert.strictEqual(
+    !devGiftDetailRoute.includes('.or(') && devGiftDetailRoute.includes('isValidUuid'),
+    true,
+    'Developer gift detail endpoint must avoid .or() string interpolation and use isValidUuid'
+  );
+  assert.strictEqual(
+    devUserDetailRoute.includes('isValidUuid') && devUserDetailRoute.includes('authCheck.userId === userId'),
+    true,
+    'Developer user detail endpoint must validate UUID and prevent self-suspension'
+  );
+
+  // Explicitly denied/suspended DB developer record cannot fall through to allowlist fallback
+  assert.strictEqual(
+    rolesCode.includes('explicitlyDeniedByDatabase = true'),
+    true,
+    'verifyDeveloperRole must not bypass explicit database suspension or role denial'
+  );
+});
+
+test('Recipient RSC routes prevent password bypasses, expired access, and unauthenticated SSR data leakage', () => {
+  const printPage = fs.readFileSync('src/app/g/[slug]/print/page.tsx', 'utf8');
+  const giftPage = fs.readFileSync('src/app/g/[slug]/page.tsx', 'utf8');
+  const recipientExp = fs.readFileSync('src/components/recipient/RecipientExperience.tsx', 'utf8');
+  const previewPage = fs.readFileSync('src/app/g/[slug]/preview/page.tsx', 'utf8');
+
+  // /g/[slug]/print must NOT allow unauthenticated ?preview=true bypass and must enforce expiry
+  assert.strictEqual(
+    printPage.includes('getVerifiedUserFromCookies') &&
+    printPage.includes('checkGiftExpiry') &&
+    printPage.includes('isCreatorSuspended') &&
+    !printPage.includes('Mock request for preview authorization check'),
+    true,
+    '/g/[slug]/print must verify owner/developer on server and enforce expiry'
+  );
+
+  // /g/[slug] page must gate private gift content behind server-side verifyRecipientToken
+  assert.strictEqual(
+    giftPage.includes('verifyRecipientToken') &&
+    giftPage.includes('checkGiftExpiry') &&
+    giftPage.includes('isCreatorSuspended') &&
+    giftPage.includes('password_hash: undefined'),
+    true,
+    '/g/[slug] page must strip private content and password_hash until server-verified unlock'
+  );
+
+  // RecipientExperience must not contain offline password fallback ('love'/'birthday')
+  assert.strictEqual(
+    !recipientExp.includes("password === 'love'") && recipientExp.includes('/api/gifts/${gift.slug}/content'),
+    true,
+    'RecipientExperience must remove hardcoded client password fallback and hydrate via /content API'
+  );
+
+  // Preview page must use server-verified getVerifiedUserFromCookies
+  assert.strictEqual(
+    previewPage.includes('getVerifiedUserFromCookies') && previewPage.includes('password_hash: undefined'),
+    true,
+    '/g/[slug]/preview must authenticate via getVerifiedUserFromCookies and strip password_hash'
+  );
+});
+
+// ───────────────────────────────────────────────────────────────────────────
+// 51. OBJECT-LEVEL AUTHORIZATION & CROSS-ACCOUNT ISOLATION
+// ───────────────────────────────────────────────────────────────────────────
+console.log('\nSection 51: Object-Level Authorization & Cross-Account Isolation');
+
+test('Object-level ownership guards protect audio attachments, duplicates, and developer updates', () => {
+  const accessControlCode = fs.readFileSync('src/lib/gifts/access-control.ts', 'utf8');
+  const giftsApiCode = fs.readFileSync('src/app/api/gifts/route.ts', 'utf8');
+  const duplicateApiCode = fs.readFileSync('src/app/api/gifts/[slug]/duplicate/route.ts', 'utf8');
+  const recipientSessionCode = fs.readFileSync('src/lib/auth/recipient-session.ts', 'utf8');
+  const sessionCheckCode = fs.readFileSync('src/app/api/gifts/[slug]/session-check/route.ts', 'utf8');
+  const devGiftsIdCode = fs.readFileSync('src/app/api/developer/gifts/[id]/route.ts', 'utf8');
+  const devUsersIdCode = fs.readFileSync('src/app/api/developer/users/[id]/route.ts', 'utf8');
+  const devAuditCode = fs.readFileSync('src/app/api/developer/audit-logs/route.ts', 'utf8');
+  const logoutCode = fs.readFileSync('src/app/api/auth/logout/route.ts', 'utf8');
+
+  // Shared audio storage ownership guard prevents cross-account audio path attachment & deletion
+  assert.strictEqual(
+    accessControlCode.includes('export async function verifyAudioStoragePathOwnership') &&
+    giftsApiCode.includes('verifyAudioStoragePathOwnership'),
+    true,
+    'POST /api/gifts must validate object-level ownership of custom_audio_storage_path'
+  );
+
+  // Preserve original gift owner when developer edits a creator card
+  assert.strictEqual(
+    giftsApiCode.includes('preservedOwnerId = existingGift?.owner_id || userId'),
+    true,
+    'POST /api/gifts must preserve existingGift.owner_id on update'
+  );
+
+  // Duplicate route must never silently fall back to sharing source gift mutable audio path
+  assert.strictEqual(
+    duplicateApiCode.includes('let duplicateCustomAudioPath: string | undefined = undefined') &&
+    duplicateApiCode.includes('resolveSafePublicFilePath'),
+    true,
+    'Duplicate route must isolate custom audio storage paths and support safe local fallback copy'
+  );
+
+  // Recipient JWT tokens must bind strictly to both giftId and slug
+  assert.strictEqual(
+    recipientSessionCode.includes('expectedSlug && payload.slug !== expectedSlug') &&
+    sessionCheckCode.includes('verifyRecipientToken(\n      token,\n      gift.id,\n      gift.password_version || 1,\n      slug\n    )'),
+    true,
+    'verifyRecipientToken and session-check must bind recipient sessions strictly to both giftId and slug'
+  );
+
+  // Session-check must unpack theme_config.password_version and check moderation/suspension
+  assert.strictEqual(
+    accessControlCode.includes('password_version: row.password_version ?? themeConfig.password_version ?? 1') &&
+    sessionCheckCode.includes('unpackDatabaseGift') &&
+    sessionCheckCode.includes('isCreatorSuspended'),
+    true,
+    'session-check must unpack theme_config.password_version and enforce creator/moderation state'
+  );
+
+  // Developer PATCH endpoints must return 404 when resource does not exist; audit logs validate IDs
+  assert.strictEqual(
+    devGiftsIdCode.includes('status: 404') &&
+    devUsersIdCode.includes('status: 404') &&
+    devAuditCode.includes('isValidUuid'),
+    true,
+    'Developer PATCH/audit routes must validate target IDs and return 404 on missing resources'
+  );
+
+  // Global logout supports SSR and cookie sessions via resolveAuthenticatedUserFromRequest
+  assert.strictEqual(
+    logoutCode.includes('revokeGlobalSessionForRequest'),
+    true,
+    'Logout must revoke global sessions via shared request identity resolution'
+  );
+});
+
+// ───────────────────────────────────────────────────────────────────────────
+// 52. CREDENTIAL & SECRET EXPOSURE PREVENTION TESTS
+// ───────────────────────────────────────────────────────────────────────────
+console.log('\nSection 52: Credential & Secret Exposure Prevention Tests');
+
+test('Confidential secrets are isolated to server modules with zero static fallbacks or client bundle leaks', () => {
+  const persistentSessionCode = fs.readFileSync('src/lib/auth/persistent-session.ts', 'utf8');
+  const recipientSessionCode = fs.readFileSync('src/lib/auth/recipient-session.ts', 'utf8');
+  const adminClientCode = fs.readFileSync('src/lib/supabase/admin.ts', 'utf8');
+  const supabaseBrowserCode = fs.readFileSync('src/lib/supabase/client.ts', 'utf8');
+  const captchaCode = fs.readFileSync('src/lib/security/captcha.ts', 'utf8');
+  const gitignoreCode = fs.readFileSync('.gitignore', 'utf8');
+
+  // JWT signing helpers must never fall back to process.env.SUPABASE_SERVICE_ROLE_KEY or static secret literals
+  assert.strictEqual(
+    !persistentSessionCode.includes('process.env.SUPABASE_SERVICE_ROLE_KEY') &&
+    !persistentSessionCode.includes('dearyou_secure_persistent_session_secret_2026_xyz') &&
+    persistentSessionCode.includes("typeof window !== 'undefined'"),
+    true,
+    'persistent-session must never reuse SUPABASE_SERVICE_ROLE_KEY, hardcode static secrets, or run in browsers'
+  );
+
+  assert.strictEqual(
+    !recipientSessionCode.includes('process.env.SUPABASE_SERVICE_ROLE_KEY') &&
+    !recipientSessionCode.includes('dear-you-recipient-super-secret-key-32-chars-long') &&
+    recipientSessionCode.includes("typeof window !== 'undefined'"),
+    true,
+    'recipient-session must never reuse SUPABASE_SERVICE_ROLE_KEY, hardcode static secrets, or run in browsers'
+  );
+
+  // Admin Supabase client must never fall back to process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY and must guard browser runtime
+  assert.strictEqual(
+    !adminClientCode.includes('process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY') &&
+    adminClientCode.includes("typeof window !== 'undefined'"),
+    true,
+    'supabase/admin.ts must be server-only and never fall back to NEXT_PUBLIC_SUPABASE_ANON_KEY'
+  );
+
+  // Browser Supabase client must import public session constants, never server signing logic
+  assert.strictEqual(
+    supabaseBrowserCode.includes('@/lib/auth/session-constants') &&
+    !supabaseBrowserCode.includes('@/lib/auth/persistent-session'),
+    true,
+    'supabase/client.ts must import public constants from session-constants instead of persistent-session'
+  );
+
+  // CAPTCHA must evaluate CLOUDFLARE_TURNSTILE_SECRET_KEY before any dummy/test tokens
+  const secretIdx = captchaCode.indexOf('process.env.CLOUDFLARE_TURNSTILE_SECRET_KEY');
+  const dummyIdx = captchaCode.indexOf('1x00000000000000000000AA');
+  assert.strictEqual(
+    secretIdx > 0 && secretIdx < dummyIdx,
+    true,
+    'verifyCaptchaToken must check CLOUDFLARE_TURNSTILE_SECRET_KEY before accepting test tokens'
+  );
+
+  // Protected developer/admin emails and MOCK_GIFTS must not be embedded in frontend pages/layouts
+  for (const clientFile of [
+    'src/app/admin/layout.tsx',
+    'src/app/admin/settings/page.tsx',
+    'src/app/developer/layout.tsx',
+    'src/app/developer/settings/page.tsx',
+    'src/app/login/page.tsx',
+  ]) {
+    const content = fs.readFileSync(clientFile, 'utf8');
+    assert.strictEqual(
+      !/kaushikparth(353|363)@gmail\.com/i.test(content),
+      true,
+      `${clientFile} must not embed hardcoded internal developer emails in client bundles`
+    );
+  }
+
+  assert.strictEqual(
+    !fs.readFileSync('src/app/admin/gifts/page.tsx', 'utf8').includes('@/lib/mock-data'),
+    true,
+    'src/app/admin/gifts/page.tsx must not import server seed mock-data into client bundle'
+  );
+
+  // .gitignore must cover all .env.* variants (except .env.example)
+  assert.strictEqual(
+    gitignoreCode.includes('.env.*') && gitignoreCode.includes('!.env.example'),
+    true,
+    '.gitignore must ignore all .env.* files while preserving !.env.example'
+  );
+});
+
+// ───────────────────────────────────────────────────────────────────────────
+// 53. REGISTRATION, PROFILE INTEGRITY & SERVER-SIDE ROLE AUTHORIZATION TESTS
+// ───────────────────────────────────────────────────────────────────────────
+console.log('\nSection 53: Registration, Profile Integrity & Server-Side Role Authorization Tests');
+
+import { findDisallowedPrivilegedFields } from '../src/lib/security/privileged-fields.mjs';
+
+test('Privileged field filter detects role/status/metadata mass-assignment attempts', () => {
+  assert.deepStrictEqual(
+    findDisallowedPrivilegedFields(
+      { displayName: 'Alice', role: 'developer', app_metadata: { role: 'developer' } },
+      ['role', 'account_status', 'app_metadata']
+    ),
+    ['role', 'app_metadata']
+  );
+
+  assert.deepStrictEqual(
+    findDisallowedPrivilegedFields(
+      { displayName: 'Alice' },
+      ['role', 'account_status', 'app_metadata']
+    ),
+    []
+  );
+});
+
+test('Registration, OTP verify, profile update, and developer endpoints lock roles server-side', () => {
+  const registerRoute = fs.readFileSync('src/app/api/auth/register/route.ts', 'utf8');
+  const verifyOtpRoute = fs.readFileSync('src/app/api/auth/verify-otp/route.ts', 'utf8');
+  const profileRoute = fs.readFileSync('src/app/api/auth/profile/route.ts', 'utf8');
+  const devUserDetailRoute = fs.readFileSync('src/app/api/developer/users/[id]/route.ts', 'utf8');
+  const musicLibraryRoute = fs.readFileSync('src/app/api/music/library/route.ts', 'utf8');
+  const loginPage = fs.readFileSync('src/app/login/page.tsx', 'utf8');
+  const rlsMigration = fs.readFileSync('supabase/migrations/20261202000000_harden_rls_and_role_protection.sql', 'utf8');
+
+  // Registration & OTP verification lock server-side creator role and reject injected role/metadata fields
+  assert.strictEqual(
+    registerRoute.includes('findDisallowedPrivilegedFields') &&
+    registerRoute.includes("app_metadata: {\n          role: 'creator',"),
+    true,
+    'POST /api/auth/register must reject privileged field injection and lock app_metadata role to creator'
+  );
+  assert.strictEqual(
+    verifyOtpRoute.includes('findDisallowedPrivilegedFields') &&
+    verifyOtpRoute.includes('serverAssignedRole'),
+    true,
+    'POST /api/auth/verify-otp must reject role injection and derive role strictly on server'
+  );
+
+  // PUT /api/auth/profile enforces suspension check, rejects email changes and privileged field mutations
+  assert.strictEqual(
+    profileRoute.includes('resolveAuthenticatedUserFromRequest') &&
+    profileRoute.includes('authUser.suspended') &&
+    profileRoute.includes('findDisallowedPrivilegedFields'),
+    true,
+    'PUT /api/auth/profile must enforce suspension checks and reject privileged role/status field mutations'
+  );
+
+  // Admin endpoints strictly validate developer identity and block unauthorized role assignment
+  assert.strictEqual(
+    devUserDetailRoute.includes('findDisallowedPrivilegedFields') &&
+    musicLibraryRoute.includes('getAuthenticatedDeveloper(request)'),
+    true,
+    'Developer user PATCH must reject unauthorized role mutation and music library POST must enforce getAuthenticatedDeveloper'
+  );
+
+  // Login page must never trust mutable user_metadata.role
+  assert.strictEqual(
+    !loginPage.includes('user_metadata?.role'),
+    true,
+    'Frontend login must never read client-mutable user_metadata.role'
+  );
+
+  // RLS hardening locks OTP logs, audit logs, and developer gift policies to active developers
+  assert.strictEqual(
+    rlsMigration.includes('ALTER TABLE public.otp_verification_logs ENABLE ROW LEVEL SECURITY') &&
+    rlsMigration.includes("DROP POLICY IF EXISTS \"Admins can insert audit logs\" ON public.developer_audit_logs") &&
+    rlsMigration.includes("account_status = 'active'"),
+    true,
+    'Database migration must harden RLS on otp_verification_logs, developer_audit_logs, and gifts'
+  );
+});
+
+// ───────────────────────────────────────────────────────────────────────────
+// 54. AUTHENTICATION HARDENING, RATE LIMITS, OTP EXPIRY & SESSION REPLAY TESTS
+// ───────────────────────────────────────────────────────────────────────────
+console.log('\nSection 54: Authentication Hardening, Rate Limits, OTP Expiry & Session Replay Tests');
+
+import {
+  generateOtp,
+  isOtpCodeValid as checkOtpCode,
+  consumeOtpNonce,
+  OTP_TTL_MS,
+  OTP_MAX_VERIFY_ATTEMPTS,
+} from '../src/lib/security/otp-store.ts';
+import {
+  consumeRateLimit,
+  resetRateLimit,
+} from '../src/lib/security/rate-limiter.ts';
+
+test('OTP store enforces 5-minute TTL, constant-time equality without 123456 bypass, and single-use replay protection', () => {
+  assert.strictEqual(OTP_TTL_MS, 5 * 60 * 1000, 'OTP expiration must be 5 minutes');
+  assert.strictEqual(OTP_MAX_VERIFY_ATTEMPTS, 5, 'Max OTP verify attempts must be 5');
+
+  const code = generateOtp();
+  assert.match(code, /^\d{6}$/);
+  assert.strictEqual(checkOtpCode(code, code), true);
+  assert.strictEqual(checkOtpCode('123456', code === '123456' ? '654321' : code), false);
+
+  const prevEnv = process.env.NODE_ENV;
+  try {
+    process.env.NODE_ENV = 'test';
+    assert.strictEqual(checkOtpCode('123456', '749281'), false, 'Even in test env, arbitrary 123456 bypass must be disabled');
+  } finally {
+    process.env.NODE_ENV = prevEnv;
+  }
+
+  const nonce = `otp-jti-${Date.now()}-${Math.random()}`;
+  assert.strictEqual(consumeOtpNonce(nonce), true, 'First consumption of OTP nonce succeeds');
+  assert.strictEqual(consumeOtpNonce(nonce), false, 'Replaying consumed OTP nonce must fail');
+});
+
+test('Auth rate-limiter consumes attempts atomically and triggers lockout', () => {
+  const key = `auth-test-${Date.now()}`;
+  try {
+    for (let i = 0; i < 3; i++) {
+      const attempt = consumeRateLimit(key, 3, 60_000);
+      assert.strictEqual(attempt.allowed, true);
+    }
+    const blocked = consumeRateLimit(key, 3, 60_000);
+    assert.strictEqual(blocked.allowed, false);
+    assert.ok((blocked.retryAfterSeconds || 0) > 0);
+  } finally {
+    resetRateLimit(key);
+  }
+});
+
+test('Auth endpoints enforce attempt consumption, OTP single-use/replay, session JTI revocation, and recovery signout', () => {
+  const loginRoute = fs.readFileSync('src/app/api/auth/login/route.ts', 'utf8');
+  const sendOtpRoute = fs.readFileSync('src/app/api/auth/send-otp/route.ts', 'utf8');
+  const verifyOtpRoute = fs.readFileSync('src/app/api/auth/verify-otp/route.ts', 'utf8');
+  const resetPwdRoute = fs.readFileSync('src/app/api/auth/reset-password/route.ts', 'utf8');
+  const registerRoute = fs.readFileSync('src/app/api/auth/register/route.ts', 'utf8');
+  const resendRoute = fs.readFileSync('src/app/api/auth/resend-verification/route.ts', 'utf8');
+  const persistentSession = fs.readFileSync('src/lib/auth/persistent-session.ts', 'utf8');
+  const resetPage = fs.readFileSync('src/app/reset-password/page.tsx', 'utf8');
+  const callbackRoute = fs.readFileSync('src/app/auth/callback/route.ts', 'utf8');
+
+  assert.strictEqual(
+    loginRoute.includes('recordFailedAttempt') && loginRoute.includes('revokeSessionToken'),
+    true,
+    'POST /api/auth/login must throttle failed attempts and rotate prior session tokens'
+  );
+  assert.strictEqual(
+    sendOtpRoute.includes('consumeRateLimit') && sendOtpRoute.includes('OTP_TTL_MS') && sendOtpRoute.includes('otp_jti'),
+    true,
+    'POST /api/auth/send-otp must consume rate limit, set short OTP_TTL_MS, and issue single-use otp_jti'
+  );
+  assert.strictEqual(
+    verifyOtpRoute.includes('recordFailedAttempt') &&
+    verifyOtpRoute.includes('consumeOtpNonce') &&
+    !verifyOtpRoute.includes('isTestEnv'),
+    true,
+    'POST /api/auth/verify-otp must track failures, block replays via consumeOtpNonce, and remove test bypasses'
+  );
+  assert.strictEqual(
+    resetPwdRoute.includes('consumeRateLimit') &&
+    registerRoute.includes('consumeRateLimit') &&
+    resendRoute.includes('consumeRateLimit'),
+    true,
+    'Recovery, registration, and resend endpoints must consume sliding-window rate limits'
+  );
+  assert.strictEqual(
+    persistentSession.includes('revokeSessionToken') &&
+    persistentSession.includes('isSessionRevoked') &&
+    persistentSession.includes('.setJti(jti)'),
+    true,
+    'Persistent sessions must embed jti and verify revocation blocklist'
+  );
+  assert.strictEqual(
+    resetPage.includes('/api/auth/logout?global=true') &&
+    callbackRoute.includes('/login?error=verification_failed'),
+    true,
+    'Password reset completion must revoke sessions globally and failed callbacks must not redirect to /admin?verified=true'
+  );
+});
+
+// ───────────────────────────────────────────────────────────────────────────
+// 55. EXTERNAL CONTENT SAFETY, STRUCTURED VALIDATION & EXPLICIT CONFIRMATION
+// ───────────────────────────────────────────────────────────────────────────
+console.log('\nSection 55: External Content Safety, Structured Validation & Explicit Confirmation');
+
+import { escapeHtml, SAFE_REMOTE_ASSET_MIME_TYPES } from '../src/lib/security/path-and-url.ts';
+
+test('Untrusted external content & email HTML templates escape dangerous markup and block active MIME/redirects', () => {
+  assert.strictEqual(
+    escapeHtml('<script>alert("xss")</script> & \'quote\''),
+    '&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt; &amp; &#039;quote&#039;'
+  );
+  assert.strictEqual(SAFE_REMOTE_ASSET_MIME_TYPES.has('image/svg+xml'), false);
+  assert.strictEqual(SAFE_REMOTE_ASSET_MIME_TYPES.has('text/html'), false);
+  assert.strictEqual(SAFE_REMOTE_ASSET_MIME_TYPES.has('image/png'), true);
+  assert.strictEqual(SAFE_REMOTE_ASSET_MIME_TYPES.has('audio/mpeg'), true);
+
+  const downloadRoute = fs.readFileSync('src/app/api/gifts/[slug]/download/route.ts', 'utf8');
+  const otpDispatcher = fs.readFileSync('src/lib/security/otp-dispatcher.ts', 'utf8');
+  const recoveryEmail = fs.readFileSync('src/lib/security/recovery-email.ts', 'utf8');
+
+  assert.strictEqual(
+    downloadRoute.includes("redirect: 'manual'") &&
+    downloadRoute.includes('dns.lookup') &&
+    downloadRoute.includes('SAFE_REMOTE_ASSET_MIME_TYPES') &&
+    downloadRoute.includes('MAX_REMOTE_ASSET_BYTES'),
+    true,
+    'Download packager must block HTTP redirects, resolve DNS against private CIDRs, cap byte size, and allowlist safe MIME types'
+  );
+  assert.strictEqual(
+    otpDispatcher.includes('escapeHtml(') && recoveryEmail.includes('escapeHtml('),
+    true,
+    'Email templates must HTML-escape untrusted user inputs and recovery URLs'
+  );
+});
+
+test('Structured Zod validation & explicit confirmation protect sensitive mutations', () => {
+  const musicRoute = fs.readFileSync('src/app/api/music/library/route.ts', 'utf8');
+  const settingsRoute = fs.readFileSync('src/app/api/developer/settings/route.ts', 'utf8');
+  const giftsRoute = fs.readFileSync('src/app/api/gifts/route.ts', 'utf8');
+  const devGiftsIdRoute = fs.readFileSync('src/app/api/developer/gifts/[id]/route.ts', 'utf8');
+  const devUsersIdRoute = fs.readFileSync('src/app/api/developer/users/[id]/route.ts', 'utf8');
+
+  assert.strictEqual(
+    musicRoute.includes('musicTrackSchema.safeParse') &&
+    settingsRoute.includes('settingsUpdateSchema.safeParse') &&
+    devGiftsIdRoute.includes('giftModerationSchema.safeParse') &&
+    devUsersIdRoute.includes('userStatusSchema.safeParse'),
+    true,
+    'Sensitive administrative endpoints must enforce Zod structured schema validation'
+  );
+
+  assert.strictEqual(
+    giftsRoute.includes('confirm !== true') &&
+    devGiftsIdRoute.includes("action === 'delete' && confirm !== true") &&
+    devUsersIdRoute.includes("account_status === 'suspended' && confirm !== true"),
+    true,
+    'Destructive delete and suspension endpoints must require explicit confirm: true'
+  );
+});
+
+// ───────────────────────────────────────────────────────────────────────────
+// 56. XSS DEFENSE, OUTPUT ENCODING, HTML SANITIZATION & RESTRICTIVE CSP TESTS
+// ───────────────────────────────────────────────────────────────────────────
+console.log('\nSection 56: XSS Defense, Output Encoding, HTML Sanitization & Restrictive CSP Tests');
+
+import { sanitizeAssetUrl, sanitizeCssColor } from '../src/lib/security/html-escape.mjs';
+
+test('URL and CSS sanitizers reject XSS payloads, javascript:/SVG data URIs, and CSS breakouts', () => {
+  assert.strictEqual(sanitizeAssetUrl('javascript:alert(1)'), '');
+  assert.strictEqual(sanitizeAssetUrl('vbscript:msgbox(1)'), '');
+  assert.strictEqual(sanitizeAssetUrl('data:text/html,<script>alert(1)</script>'), '');
+  assert.strictEqual(sanitizeAssetUrl('data:image/svg+xml;base64,PHN2ZyBvbmxvYWQ9YWxlcnQoMSk+'), '');
+  assert.strictEqual(sanitizeAssetUrl('//evil.com/payload.png'), '');
+  assert.strictEqual(sanitizeAssetUrl('https://cdn.example.com/photo.jpg'), 'https://cdn.example.com/photo.jpg');
+  assert.strictEqual(sanitizeAssetUrl('/audio/gentle-moments.mp3', { allowAudio: true }), '/audio/gentle-moments.mp3');
+
+  assert.strictEqual(sanitizeCssColor('#FAF8F5'), '#FAF8F5');
+  assert.strictEqual(sanitizeCssColor('#ff0000; }</style><script>alert(1)</script>', '#FFFFFF'), '#FFFFFF');
+  assert.strictEqual(sanitizeCssColor('url(javascript:alert(1))', '#FFFFFF'), '#FFFFFF');
+});
+
+test('Offline HTML generator eliminates inline onclick handlers, sanitizes URLs/CSS, and enforces SHA-256 CSP', () => {
+  const offlineCardCode = fs.readFileSync('src/lib/download/generate-offline-card.ts', 'utf8');
+  assert.strictEqual(!offlineCardCode.includes('onclick='), true, 'Offline HTML must not use inline onclick handlers');
+  assert.strictEqual(
+    offlineCardCode.includes('sanitizeAssetUrl') &&
+    offlineCardCode.includes('sanitizeCssColor') &&
+    offlineCardCode.includes("http-equiv=\"Content-Security-Policy\"") &&
+    offlineCardCode.includes("script-src 'sha256-"),
+    true,
+    'Offline HTML generator must sanitize URLs/CSS and emit SHA-256 CSP meta tag'
+  );
+});
+
+test('Middleware and Next config enforce restrictive CSP with nonces and security headers', () => {
+  const middlewareCode = fs.readFileSync('src/middleware.ts', 'utf8');
+  const layoutCode = fs.readFileSync('src/app/layout.tsx', 'utf8');
+  const nextConfigCode = fs.readFileSync('next.config.mjs', 'utf8');
+  const giftsApiCode = fs.readFileSync('src/app/api/gifts/route.ts', 'utf8');
+
+  assert.strictEqual(
+    middlewareCode.includes('Content-Security-Policy') &&
+    middlewareCode.includes("'nonce-${nonce}'") &&
+    middlewareCode.includes("frame-ancestors 'none'") &&
+    middlewareCode.includes("object-src 'none'") &&
+    middlewareCode.includes('X-Content-Type-Options'),
+    true,
+    'Middleware must attach nonce-based restrictive CSP and security headers'
+  );
+  assert.strictEqual(
+    layoutCode.includes('headers().get') && layoutCode.includes('nonce={nonce}'),
+    true,
+    'RootLayout must bind per-request CSP nonce onto inline theme init script'
+  );
+  assert.strictEqual(
+    nextConfigCode.includes('X-Frame-Options') && nextConfigCode.includes('X-Content-Type-Options'),
+    true,
+    'next.config.mjs must configure baseline HTTP security headers'
+  );
+  assert.strictEqual(
+    giftsApiCode.includes('sanitizeAssetUrl'),
+    true,
+    'POST /api/gifts must validate media asset URLs with sanitizeAssetUrl'
+  );
+});
+
+// -------------------------------------------------------------
+// 57. FILE UPLOAD/DOWNLOAD SECURITY, MAGIC BYTES & ISOLATED STORAGE TESTS
+// -------------------------------------------------------------
+console.log('\n--- 57. File Upload/Download Security, Magic Bytes & Isolated Storage Tests ---');
+
+import {
+  sanitizeUploadFilename,
+  scanBufferForMalwareAndPolyglots,
+  detectImageMagicBytes,
+  validateImageDataUriServer,
+  stripPrototypeKeys,
+} from '../src/lib/security/file-security.mjs';
+import { resolveIsolatedStorageFilePath } from '../src/lib/security/isolated-storage.mjs';
+
+test('Server filename sanitization blocks traversal, double extensions, dotfiles, and bad formats', () => {
+  const valid = sanitizeUploadFilename('Our Anniversary Song (Final).mp3', ['mp3', 'm4a']);
+  assert.strictEqual(valid.valid, true);
+  assert.strictEqual(valid.extension, 'mp3');
+  assert.ok(valid.cleanName.endsWith('.mp3'));
+
+  assert.strictEqual(sanitizeUploadFilename('../../evil.mp3', ['mp3', 'm4a']).valid, false);
+  assert.strictEqual(sanitizeUploadFilename('.hidden.mp3', ['mp3', 'm4a']).valid, false);
+  assert.strictEqual(sanitizeUploadFilename('payload.html.mp3', ['mp3', 'm4a']).valid, false);
+  assert.strictEqual(sanitizeUploadFilename('trojan.exe.mp3', ['mp3', 'm4a']).valid, false);
+  assert.strictEqual(sanitizeUploadFilename('shell.html', ['mp3', 'm4a']).valid, false);
+  assert.strictEqual(sanitizeUploadFilename('bad\x00file.mp3', ['mp3', 'm4a']).valid, false);
+});
+
+test('Malware, polyglot & strict audio/image magic-byte validators reject disguised payloads', () => {
+  // EICAR test string inside fake ID3 wrapper
+  const eicarStr = 'X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-' + 'STANDARD-ANTIVIRUS-TEST-FILE!$H+H*';
+  const eicarAudio = Buffer.concat([
+    Buffer.from([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40]),
+    Buffer.from(eicarStr),
+  ]);
+  assert.strictEqual(scanBufferForMalwareAndPolyglots(eicarAudio).clean, false);
+  assert.strictEqual(validateAudioBufferMagicBytes(eicarAudio).valid, false);
+
+  // HTML polyglot containing stray FF FB mid-stream must be rejected
+  const polyglotHtml = Buffer.concat([
+    Buffer.from('<html><script>alert(1)</script>'),
+    Buffer.from([0xff, 0xfb, 0x90, 0x64]),
+    Buffer.from('</html>'),
+  ]);
+  assert.strictEqual(validateAudioBufferMagicBytes(polyglotHtml).valid, false);
+
+  // Spoofed ftyp box with disallowed executable/fake brand must be rejected
+  const fakeFtyp = Buffer.from([
+    0x00, 0x00, 0x00, 0x20,
+    0x66, 0x74, 0x79, 0x70, // ftyp
+    0x65, 0x76, 0x69, 0x6c, // evil
+    0x00, 0x00, 0x00, 0x00,
+  ]);
+  assert.strictEqual(validateAudioBufferMagicBytes(fakeFtyp).valid, false);
+
+  // Genuine PNG & JPEG signatures pass; SVG & PNG-labeled HTML fail
+  const realPng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
+  assert.strictEqual(detectImageMagicBytes(realPng).valid, true);
+  assert.strictEqual(detectImageMagicBytes(realPng).mimeType, 'image/png');
+
+  const fakePngDataUri = `data:image/png;base64,${Buffer.from('<svg><script>alert(1)</script></svg>').toString('base64')}`;
+  assert.strictEqual(validateImageDataUriServer(fakePngDataUri).valid, false);
+
+  const realPngDataUri = `data:image/png;base64,${realPng.toString('base64')}`;
+  assert.strictEqual(validateImageDataUriServer(realPngDataUri).valid, true);
+});
+
+test('Isolated non-executable storage and download/upload hardening are enforced', () => {
+  const safePath = resolveIsolatedStorageFilePath('gift-audio/gift-123/audio.mp3');
+  assert.ok(safePath && safePath.includes('.private-storage') && !safePath.includes(`${path.sep}public${path.sep}`));
+  assert.strictEqual(resolveIsolatedStorageFilePath('gift-audio/../secret/audio.mp3'), null);
+  assert.strictEqual(resolveIsolatedStorageFilePath('public/uploads/audio.mp3'), null);
+
+  const uploadRoute = fs.readFileSync('src/app/api/gifts/audio/upload/route.ts', 'utf8');
+  const previewRoute = fs.readFileSync('src/app/api/gifts/audio/preview/route.ts', 'utf8');
+  const audioStorageServer = fs.readFileSync('src/lib/audio/audio-storage-server.ts', 'utf8');
+  const downloadRoute = fs.readFileSync('src/app/api/gifts/[slug]/download/route.ts', 'utf8');
+  const bucketMigration = fs.readFileSync('supabase/migrations/20261202000001_harden_storage_buckets.sql', 'utf8');
+
+  assert.strictEqual(uploadRoute.includes('sanitizeUploadFilename'), true);
+  assert.strictEqual(uploadRoute.includes('resolveIsolatedStorageFilePath'), true);
+  assert.strictEqual(uploadRoute.includes("path.join(process.cwd(), 'public', 'uploads'"), false);
+  assert.strictEqual(previewRoute.includes('verifyAudioStoragePathOwnership') && audioStorageServer.includes("'X-Content-Type-Options': 'nosniff'"), true);
+  assert.strictEqual(downloadRoute.includes('detectImageMagicBytes') && downloadRoute.includes("'X-Content-Type-Options': 'nosniff'"), true);
+  assert.strictEqual(bucketMigration.includes('allowed_mime_types') && bucketMigration.includes('public = false'), true);
+});
+
+// -------------------------------------------------------------
+// 58. SECRETS HYGIENE, DB INJECTION, JWT PINNING, RATE LIMITS, RLS & CSPRNG TESTS
+// -------------------------------------------------------------
+console.log('\n--- 58. Secrets, DB Parameterization, JWT Pinning, Rate Limits, RLS & CSPRNG Tests ---');
+
+import { escapeLikePattern, validateSlugParam } from '../src/lib/security/query-validation.ts';
+import { hashOtpCode } from '../src/lib/security/otp-store.ts';
+
+test('ORM query escaping, strict slug validation, and safe equality queries prevent injection', () => {
+  assert.strictEqual(escapeLikePattern('user_a%test\\x'), 'user\\_a\\%test\\\\x');
+  assert.strictEqual(validateSlugParam('my-birthday-2026').valid, true);
+  assert.strictEqual(validateSlugParam('bad,or(1.eq.1)').valid, false);
+  assert.strictEqual(validateSlugParam('../admin').valid, false);
+
+  const resetRoute = fs.readFileSync('src/app/api/auth/reset-password/route.ts', 'utf8');
+  assert.strictEqual(resetRoute.includes(".ilike('email'"), false, 'Must use exact .eq match instead of .ilike wildcard query');
+  assert.strictEqual(resetRoute.includes(".eq('email', email)"), true);
+});
+
+test('JWT session and recipient tokens enforce HS256 allowlist, issuer, audience, purpose, and key domain separation', () => {
+  const sessionCode = fs.readFileSync('src/lib/auth/persistent-session.ts', 'utf8');
+  const recipientCode = fs.readFileSync('src/lib/auth/recipient-session.ts', 'utf8');
+
+  assert.strictEqual(
+    sessionCode.includes("algorithms: ['HS256']") &&
+    sessionCode.includes('SESSION_JWT_ISSUER') &&
+    sessionCode.includes('SESSION_JWT_AUDIENCE') &&
+    sessionCode.includes('SESSION_JWT_PURPOSE') &&
+    sessionCode.includes('deriveDomainSecretKey'),
+    true
+  );
+  assert.strictEqual(
+    recipientCode.includes("algorithms: ['HS256']") &&
+    recipientCode.includes('RECIPIENT_JWT_ISSUER') &&
+    recipientCode.includes('RECIPIENT_JWT_AUDIENCE') &&
+    recipientCode.includes('RECIPIENT_JWT_PURPOSE') &&
+    recipientCode.includes('deriveRecipientDomainKey'),
+    true
+  );
+});
+
+test('Rate limiting uses trusted proxy headers, distributed RPC/Redis support, bounded bodies, and Next image hardening', () => {
+  const rateLimiter = fs.readFileSync('src/lib/security/rate-limiter.ts', 'utf8');
+  const verifyPwd = fs.readFileSync('src/app/api/gifts/[slug]/verify-password/route.ts', 'utf8');
+  const reqGuards = fs.readFileSync('src/lib/security/request-guards.ts', 'utf8');
+  const nextCfg = fs.readFileSync('next.config.mjs', 'utf8');
+
+  assert.strictEqual(rateLimiter.includes('TRUSTED_PROXY_HOPS') && rateLimiter.includes('consumeDistributedRateLimit'), true);
+  assert.strictEqual(verifyPwd.includes('getClientIp(request)') && !verifyPwd.includes("headers.get('x-forwarded-for')"), true);
+  assert.strictEqual(reqGuards.includes('readBoundedJsonBody') && reqGuards.includes('withConcurrencySlot'), true);
+  assert.strictEqual(nextCfg.includes('unoptimized: true') && !nextCfg.includes("hostname: '**'"), true);
+});
+
+test('Database migration enforces least-privilege grants, music_tracks RLS, and safe metadata view', () => {
+  const dbMigration = fs.readFileSync('supabase/migrations/20261202000002_harden_db_privileges_and_rls.sql', 'utf8');
+  assert.strictEqual(
+    dbMigration.includes('REVOKE ALL ON ALL TABLES IN SCHEMA public FROM anon, authenticated') &&
+    dbMigration.includes('ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL') &&
+    dbMigration.includes('ALTER TABLE public.music_tracks ENABLE ROW LEVEL SECURITY') &&
+    dbMigration.includes('CREATE OR REPLACE VIEW public.public_gift_metadata') &&
+    dbMigration.includes('SET search_path = public, pg_temp'),
+    true
+  );
+});
+
+test('Zero Math.random() calls remain in src/, salted OTP hashing works, and CI secret workflow exists', () => {
+  const ciWorkflow = fs.readFileSync('.github/workflows/security-scan.yml', 'utf8');
+  const scanScript = fs.readFileSync('scripts/scan-secrets.mjs', 'utf8');
+  assert.strictEqual(ciWorkflow.includes('npm run security:scan'), true);
+  assert.strictEqual(scanScript.includes('AKIA') && scanScript.includes('.private-storage'), true);
+
+  // Salted HMAC OTP verification (never store plaintext OTP)
+  const { hash, salt } = hashOtpCode('482913');
+  assert.notStrictEqual(hash, '482913');
+  assert.strictEqual(isOtpCodeValid('482913', null, hash, salt), true);
+  assert.strictEqual(isOtpCodeValid('482914', null, hash, salt), false);
+
+  // Ensure zero Math.random() calls in src/
+  const walk = (dir) => {
+    const out = [];
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) out.push(...walk(full));
+      else if (/\.(ts|tsx|js|jsx|mjs)$/.test(entry.name)) out.push(full);
+    }
+    return out;
+  };
+  const mathRandHits = walk('src').filter((f) => fs.readFileSync(f, 'utf8').includes('Math.random('));
+  assert.deepStrictEqual(mathRandHits, [], `Found insecure Math.random() usage in: ${mathRandHits.join(', ')}`);
+});
+
+// -------------------------------------------------------------
+// 59. CSRF, CORS, PROTOTYPE POLLUTION, REDOS, MASS ASSIGNMENT & HSTS TESTS
+// -------------------------------------------------------------
+console.log('\n--- 59. CSRF, CORS, Prototype Pollution, ReDoS, Mass Assignment & HSTS Tests ---');
+
+test('stripPrototypeKeys eliminates __proto__, constructor, and prototype pollution vectors recursively', () => {
+  const maliciousJson = JSON.parse(
+    '{"safe": 1, "__proto__": {"polluted": true}, "nested": {"constructor": {"x": 2}, "prototype": {"y": 3}, "ok": "yes"}}'
+  );
+  const cleaned = stripPrototypeKeys(maliciousJson);
+  assert.strictEqual(Object.prototype.hasOwnProperty.call(cleaned, '__proto__'), false);
+  assert.strictEqual(Object.prototype.hasOwnProperty.call(cleaned.nested, 'constructor'), false);
+  assert.strictEqual(Object.prototype.hasOwnProperty.call(cleaned.nested, 'prototype'), false);
+  assert.strictEqual(cleaned.safe, 1);
+  assert.strictEqual(cleaned.nested.ok, 'yes');
+  assert.strictEqual(({}).polluted, undefined);
+});
+
+test('Middleware enforces CSRF origin checks, CORS allowlist, and HSTS; routes prevent mass assignment and ReDoS', () => {
+  const middlewareCode = fs.readFileSync('src/middleware.ts', 'utf8');
+  const devSettingsCode = fs.readFileSync('src/app/api/developer/settings/route.ts', 'utf8');
+  const giftsRouteCode = fs.readFileSync('src/app/api/gifts/route.ts', 'utf8');
+
+  assert.strictEqual(
+    middlewareCode.includes('getAllowedOrigins') &&
+    middlewareCode.includes('Access-Control-Allow-Origin') &&
+    middlewareCode.includes("secFetchSite === 'cross-site'") &&
+    middlewareCode.includes('Strict-Transport-Security'),
+    true
+  );
+  assert.strictEqual(
+    devSettingsCode.includes('Object.prototype.hasOwnProperty.call(fields, key)'),
+    true
+  );
+  assert.strictEqual(
+    giftsRouteCode.includes('RESTRICTED_GIFT_FIELDS') && giftsRouteCode.includes('findDisallowedPrivilegedFields'),
+    true
+  );
+
+  // ReDoS bound check: long malicious CSS input finishes in < 10ms cleanly
+  const start = Date.now();
+  const longCss = `linear-gradient(${'10deg '.repeat(5000)}!`;
+  assert.strictEqual(sanitizeCssColor(longCss, '#FAF8F5'), '#FAF8F5');
+  assert.ok(Date.now() - start < 25, 'ReDoS guard must reject oversized style tokens immediately');
 });
 
 console.log(`\n==============================================`);

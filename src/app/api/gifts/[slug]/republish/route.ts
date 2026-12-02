@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { MOCK_GIFTS } from '@/lib/mock-data';
 import { createAdminClient } from '@/lib/supabase/admin';
+import { requireGiftOwnership } from '@/lib/gifts/access-control';
+import { isValidUuid } from '@/lib/security/path-and-url';
 
 export async function POST(
   request: NextRequest,
@@ -8,6 +10,11 @@ export async function POST(
 ) {
   try {
     const { slug } = params;
+    const ownership = await requireGiftOwnership(request, slug);
+    if (!ownership.ok) {
+      return NextResponse.json({ error: ownership.error }, { status: ownership.status });
+    }
+
     const body = await request.json();
     const {
       expiry_enabled = false,
@@ -17,11 +24,7 @@ export async function POST(
       expiry_message,
     } = body;
 
-    const gift = MOCK_GIFTS[slug];
-    if (!gift) {
-      return NextResponse.json({ error: 'Gift not found' }, { status: 404 });
-    }
-
+    const gift = { ...ownership.gift };
     const nowIso = new Date().toISOString();
 
     // 1. Update In-Memory / Object Record
@@ -35,10 +38,14 @@ export async function POST(
     gift.republished_at = nowIso;
     gift.updated_at = nowIso;
 
+    if (MOCK_GIFTS[slug]) {
+      MOCK_GIFTS[slug] = gift;
+    }
+
     // 2. Persist to Supabase database if connected
     try {
       const supabaseAdmin = createAdminClient();
-      await supabaseAdmin
+      let updateQuery = supabaseAdmin
         .from('gifts')
         .update({
           status: 'published',
@@ -46,16 +53,22 @@ export async function POST(
           expiry_enabled: Boolean(expiry_enabled),
           expires_at: expiry_enabled ? expires_at : null,
           expiry_timezone,
-          expiry_heading: gift.expiry_heading,
-          expiry_message: gift.expiry_message,
+          expiry_heading: gift.expiry_heading || null,
+          expiry_message: gift.expiry_message || null,
           republished_at: nowIso,
           updated_at: nowIso,
         })
         .eq('id', gift.id);
 
+      if (!ownership.user.isDeveloper) {
+        updateQuery = updateQuery.eq('owner_id', ownership.user.userId);
+      }
+      await updateQuery;
+
       // Audit Log Entry
       await supabaseAdmin.from('developer_audit_logs').insert({
-        developer_email: 'creator@republish',
+        developer_id: isValidUuid(ownership.user.userId) ? ownership.user.userId : null,
+        developer_email: ownership.user.email || 'creator@republish',
         action_type: 'gift_republished',
         target_gift_id: gift.id,
         target_gift_title: gift.title,
@@ -74,7 +87,7 @@ export async function POST(
     return NextResponse.json({
       success: true,
       message: `"${gift.title}" has been republished successfully! The recipient can now visit /g/${gift.slug} again.`,
-      gift,
+      gift: { ...gift, password_hash: undefined },
     });
   } catch (error: any) {
     console.error('Republish gift error:', error);

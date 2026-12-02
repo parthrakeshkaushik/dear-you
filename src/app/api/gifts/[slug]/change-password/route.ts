@@ -2,12 +2,12 @@ import { NextRequest, NextResponse } from 'next/server';
 import { hashPassword } from '@/lib/auth/password';
 import { MOCK_GIFTS } from '@/lib/mock-data';
 import { createAdminClient } from '@/lib/supabase/admin';
+import { requireGiftOwnership } from '@/lib/gifts/access-control';
 
 /**
  * POST /api/gifts/[slug]/change-password
  * Updates the card password and increments its password_version.
- * This guarantees immediate server-side revocation of all existing recipient
- * access sessions without affecting the creator's session or other cards.
+ * Deny-by-default: Strictly requires authenticated owner or platform developer.
  */
 export async function POST(
   request: NextRequest,
@@ -15,6 +15,11 @@ export async function POST(
 ) {
   try {
     const { slug } = params;
+    const ownership = await requireGiftOwnership(request, slug);
+    if (!ownership.ok) {
+      return NextResponse.json({ error: ownership.error }, { status: ownership.status });
+    }
+
     const body = await request.json();
     const { new_password, password_hint } = body;
 
@@ -25,10 +30,7 @@ export async function POST(
       );
     }
 
-    const gift = MOCK_GIFTS[slug];
-    if (!gift) {
-      return NextResponse.json({ error: 'Gift not found' }, { status: 404 });
-    }
+    const gift = ownership.gift;
 
     // 1. Hash the new password securely
     const newHash = await hashPassword(new_password.trim());
@@ -36,36 +38,51 @@ export async function POST(
     // 2. Increment password_version
     const nextVersion = (gift.password_version || 1) + 1;
 
-    // 3. Update in-memory repository
-    gift.password_hash = newHash;
-    gift.password_version = nextVersion;
-    if (password_hint !== undefined) {
-      gift.password_hint = password_hint.trim() || undefined;
+    // 3. Update in-memory repository if cached
+    if (MOCK_GIFTS[slug]) {
+      MOCK_GIFTS[slug].password_hash = newHash;
+      MOCK_GIFTS[slug].password_version = nextVersion;
+      if (password_hint !== undefined) {
+        MOCK_GIFTS[slug].password_hint = password_hint.trim() || undefined;
+      }
+      MOCK_GIFTS[slug].updated_at = new Date().toISOString();
     }
-    gift.updated_at = new Date().toISOString();
+
+    const nextHint =
+      password_hint !== undefined ? password_hint.trim() || undefined : gift.password_hint;
 
     // Also update alias if this is demo-gift
     if (slug === 'demo-gift' && MOCK_GIFTS['demo']) {
       MOCK_GIFTS['demo'].password_hash = newHash;
       MOCK_GIFTS['demo'].password_version = nextVersion;
-      MOCK_GIFTS['demo'].password_hint = gift.password_hint;
+      MOCK_GIFTS['demo'].password_hint = nextHint;
     } else if (slug === 'demo' && MOCK_GIFTS['demo-gift']) {
       MOCK_GIFTS['demo-gift'].password_hash = newHash;
       MOCK_GIFTS['demo-gift'].password_version = nextVersion;
-      MOCK_GIFTS['demo-gift'].password_hint = gift.password_hint;
+      MOCK_GIFTS['demo-gift'].password_hint = nextHint;
     }
 
     // 4. Update Supabase database safely
     try {
       const supabaseAdmin = createAdminClient();
-      await supabaseAdmin
+      const updatedThemeConfig = {
+        ...(gift.theme_config || {}),
+        password_version: nextVersion,
+      };
+      let query = supabaseAdmin
         .from('gifts')
         .update({
           password_hash: newHash,
-          password_hint: gift.password_hint,
+          password_hint: nextHint || null,
+          theme_config: updatedThemeConfig,
           updated_at: new Date().toISOString(),
         })
-        .eq('slug', slug);
+        .eq('id', gift.id);
+
+      if (!ownership.user.isDeveloper) {
+        query = query.eq('owner_id', ownership.user.userId);
+      }
+      await query;
     } catch (dbErr) {
       console.warn('Database password update note:', dbErr);
     }

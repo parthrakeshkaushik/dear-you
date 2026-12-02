@@ -1,4 +1,5 @@
 import type { Metadata, Viewport } from "next";
+import { headers } from "next/headers";
 import "@/styles/globals.css";
 import { PlatformThemeProvider, platformThemeInitScript } from "@/lib/theme/platform-theme";
 
@@ -76,10 +77,20 @@ export default function RootLayout({
 }: {
   children: React.ReactNode;
 }) {
+  let nonce: string | undefined;
+  try {
+    nonce = headers().get("x-nonce") || undefined;
+  } catch {
+    nonce = undefined;
+  }
+
   return (
     <html lang="en" suppressHydrationWarning>
       <head>
-        <script dangerouslySetInnerHTML={{ __html: platformThemeInitScript }} />
+        <script
+          nonce={nonce}
+          dangerouslySetInnerHTML={{ __html: platformThemeInitScript }}
+        />
         <link rel="icon" href="/favicon.ico" sizes="any" />
         <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
         <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png" />

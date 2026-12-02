@@ -4,6 +4,7 @@ import React, { useEffect } from 'react';
 import Link from 'next/link';
 import { Printer, ArrowLeft, Heart, Sparkles, Check, Gift as GiftIcon, Shield } from 'lucide-react';
 import { Gift } from '@/types/gift';
+import { sanitizeAssetUrl } from '@/lib/security/html-escape.mjs';
 
 interface PrintKeepsakeViewProps {
   gift: Gift;
@@ -140,10 +141,10 @@ export function PrintKeepsakeView({ gift, autoPrint = false }: PrintKeepsakeView
           </div>
 
           {/* Cover Photograph (if provided) */}
-          {gift.cover_image && (
+          {sanitizeAssetUrl(gift.cover_image) && (
             <div className="my-6 max-w-md mx-auto w-full rounded-2xl overflow-hidden border-2 border-stone-200 shadow-md print:shadow-none avoid-break">
               <img
-                src={gift.cover_image}
+                src={sanitizeAssetUrl(gift.cover_image)}
                 alt={giftTitle}
                 className="w-full h-64 object-cover object-center"
               />
@@ -230,7 +231,7 @@ export function PrintKeepsakeView({ gift, autoPrint = false }: PrintKeepsakeView
                 >
                   <div className="rounded-lg overflow-hidden bg-stone-100 aspect-4/3 mb-3 border border-stone-100">
                     <img
-                      src={m.image_path}
+                      src={sanitizeAssetUrl(m.image_path) || undefined}
                       alt={m.caption || `Memory photograph ${idx + 1}`}
                       className="w-full h-full object-cover"
                     />

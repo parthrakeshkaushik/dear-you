@@ -6,6 +6,9 @@
 # testing
 /coverage
 
+# isolated server-side upload storage (never inside public/ webroot)
+/.private-storage/
+
 # next.js
 /.next/
 /out/
@@ -22,9 +25,11 @@ npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
 
-# local env files
-.env*.local
+# local env files (never commit real secrets or environment overrides)
 .env
+.env.*
+!.env.example
+!.env.template
 
 # vercel
 .vercel

@@ -1,13 +1,14 @@
 import React from 'react';
-import { notFound, redirect } from 'next/navigation';
+import { notFound } from 'next/navigation';
 import { cookies } from 'next/headers';
 import type { Metadata } from 'next';
 import { getGiftWithChildCollections } from '@/lib/gifts/fetch-gift';
-import { MOCK_USERS } from '@/lib/mock-data';
+import { isCreatorSuspended } from '@/lib/gifts/creator-status';
+import { checkGiftExpiry } from '@/lib/expiry';
 import { verifyRecipientToken, getRecipientCookieName } from '@/lib/auth/recipient-session';
-import { isAuthorizedPreviewUser } from '@/lib/auth/roles';
+import { getVerifiedUserFromCookies } from '@/lib/auth/server-auth';
 import { PrintKeepsakeView } from '@/components/recipient/PrintKeepsakeView';
-import { Lock, ArrowLeft } from 'lucide-react';
+import { Lock, ArrowLeft, Clock } from 'lucide-react';
 import Link from 'next/link';
 
 interface PrintPageProps {
@@ -46,14 +47,26 @@ export default async function PrintKeepsakePage({ params, searchParams }: PrintP
     notFound();
   }
 
-  // Check creator status & moderation
-  const owner = MOCK_USERS.find((u) => u.id === gift.owner_id);
-  const isCreatorSuspended = owner?.account_status === 'suspended';
+  // Server-side creator preview verification (strictly requires authenticated owner or developer)
+  let isAuthorizedPreview = false;
+  if (searchParams.preview === 'true') {
+    const authUser = await getVerifiedUserFromCookies();
+    if (
+      authUser &&
+      (authUser.role === 'developer' || (gift.owner_id && gift.owner_id === authUser.id))
+    ) {
+      isAuthorizedPreview = true;
+    }
+  }
+
+  // Check creator status & moderation (unless authorized preview)
+  const creatorSuspended = await isCreatorSuspended(gift.owner_id);
   if (
-    gift.moderation_status === 'paused' ||
-    gift.moderation_status === 'unpublished' ||
-    gift.status !== 'published' ||
-    isCreatorSuspended
+    !isAuthorizedPreview &&
+    (gift.moderation_status === 'paused' ||
+      gift.moderation_status === 'unpublished' ||
+      gift.status !== 'published' ||
+      creatorSuspended)
   ) {
     return (
       <div className="min-h-screen flex items-center justify-center p-6 bg-[#FDFBF7] text-center">
@@ -75,7 +88,35 @@ export default async function PrintKeepsakePage({ params, searchParams }: PrintP
     );
   }
 
-  // Password Protection Gate Check
+  // Strict Server-Side Expiry Enforcement (unless authorized preview)
+  if (!isAuthorizedPreview) {
+    const expiry = checkGiftExpiry(gift.expiry_enabled, gift.expires_at, gift.expiry_timezone);
+    if (expiry.isExpired) {
+      return (
+        <div className="min-h-screen flex items-center justify-center p-6 bg-[#FDFBF7] text-center">
+          <div className="max-w-md p-8 rounded-2xl bg-white border border-stone-200 shadow-lg">
+            <div className="w-12 h-12 rounded-2xl bg-amber-50 text-amber-700 flex items-center justify-center mx-auto mb-4 border border-amber-200">
+              <Clock className="w-6 h-6" />
+            </div>
+            <h2 className="font-serif text-xl font-semibold text-stone-900 mb-2">
+              Keepsake Has Expired
+            </h2>
+            <p className="text-xs text-stone-600 mb-4">
+              This online gift has reached its expiration date and is no longer available for online printing.
+            </p>
+            <Link
+              href={`/g/${gift.slug}`}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-stone-900 text-white text-xs font-semibold"
+            >
+              <span>Return to Gift Page</span>
+            </Link>
+          </div>
+        </div>
+      );
+    }
+  }
+
+  // Password Protection Gate Check (deny-by-default unless verified cookie or server-verified owner/developer preview)
   if (gift.password_hash) {
     const cookieStore = cookies();
     const cookieName = getRecipientCookieName(slug);
@@ -83,17 +124,16 @@ export default async function PrintKeepsakePage({ params, searchParams }: PrintP
     let hasAccess = false;
 
     if (token) {
-      const authCheck = await verifyRecipientToken(token, gift.id, gift.password_version || 1);
+      const authCheck = await verifyRecipientToken(
+        token,
+        gift.id,
+        gift.password_version || 1,
+        slug
+      );
       hasAccess = authCheck.valid;
     }
 
-    // Check preview param
-    if (!hasAccess && searchParams.preview === 'true') {
-      // Mock request for preview authorization check
-      hasAccess = true;
-    }
-
-    if (!hasAccess) {
+    if (!hasAccess && !isAuthorizedPreview) {
       return (
         <div className="min-h-screen flex items-center justify-center p-6 bg-[#FDFBF7] text-center">
           <div className="max-w-md w-full p-8 rounded-3xl bg-white border border-stone-200 shadow-xl">
@@ -121,9 +161,11 @@ export default async function PrintKeepsakePage({ params, searchParams }: PrintP
     }
   }
 
+  const sanitizedGift = { ...gift, password_hash: undefined };
+
   return (
     <PrintKeepsakeView
-      gift={gift}
+      gift={sanitizedGift}
       autoPrint={searchParams.autoPrint === 'true'}
     />
   );

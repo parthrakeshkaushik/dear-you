@@ -2,9 +2,10 @@ import { NextRequest, NextResponse } from 'next/server';
 import { verifyRecipientToken, getRecipientCookieName } from '@/lib/auth/recipient-session';
 import { isAuthorizedPreviewUser } from '@/lib/auth/roles';
 import { checkGiftExpiry } from '@/lib/expiry';
-import { MOCK_GIFTS, MOCK_USERS } from '@/lib/mock-data';
+import { MOCK_GIFTS } from '@/lib/mock-data';
 import { createAdminClient } from '@/lib/supabase/admin';
-import { unpackDatabaseGift } from '@/app/api/gifts/route';
+import { unpackDatabaseGift } from '@/lib/gifts/access-control';
+import { isCreatorSuspended } from '@/lib/gifts/creator-status';
 
 export async function GET(
   request: NextRequest,
@@ -58,9 +59,8 @@ export async function GET(
       );
     }
 
-    // 2. Check Creator Account Status
-    const owner = MOCK_USERS.find((u) => u.id === gift.owner_id);
-    if (owner && owner.account_status === 'suspended') {
+    // 2. Check Creator Account Status (against Supabase admin_users and MOCK_USERS)
+    if (await isCreatorSuspended(gift.owner_id)) {
       return NextResponse.json(
         {
           isUnavailable: true,
@@ -101,7 +101,8 @@ export async function GET(
       const authCheck = await verifyRecipientToken(
         token,
         gift.id,
-        gift.password_version || 1
+        gift.password_version || 1,
+        slug
       );
       hasAccess = authCheck.valid;
       isPasswordRevoked = !!authCheck.passwordRevoked;

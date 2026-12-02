@@ -3,13 +3,40 @@ import { createServerClient } from '@supabase/ssr';
 import { createAdminClient } from '@/lib/supabase/admin';
 import {
   verifySessionExpiryToken,
+  revokeSessionToken,
+  revokeAllUserSessions,
   SESSION_COOKIE_NAME,
 } from '@/lib/auth/persistent-session';
+import { isValidUuid } from '@/lib/security/uuid.mjs';
+import { findDisallowedPrivilegedFields } from '@/lib/security/privileged-fields.mjs';
+
+export { findDisallowedPrivilegedFields };
 
 export const AUTHORIZED_DEVELOPER_EMAILS = [
   'kaushikparth363@gmail.com',
   'kaushikparth353@gmail.com',
 ] as const;
+
+function getDeveloperEmailAllowlist(): string[] {
+  const envEmails = (process.env.DEVELOPER_EMAILS || '')
+    .split(',')
+    .map((e) => e.trim().toLowerCase())
+    .filter(Boolean);
+  const combined = new Set<string>([
+    ...AUTHORIZED_DEVELOPER_EMAILS.map((e) => e.toLowerCase()),
+    ...envEmails,
+  ]);
+  return Array.from(combined);
+}
+
+export interface AuthenticatedRequestUser {
+  authenticated: boolean;
+  suspended?: boolean;
+  userId?: string;
+  email?: string;
+  role?: 'developer' | 'creator';
+  isDeveloper: boolean;
+}
 
 /**
  * Checks if a given email is one of the designated platform developer accounts
@@ -17,19 +44,18 @@ export const AUTHORIZED_DEVELOPER_EMAILS = [
 export function isAuthorizedDeveloperEmail(email?: string | null): boolean {
   if (!email) return false;
   const clean = email.trim().toLowerCase();
-  return AUTHORIZED_DEVELOPER_EMAILS.some((devEmail) => devEmail.toLowerCase() === clean);
+  return getDeveloperEmailAllowlist().includes(clean);
 }
 
 /**
- * Extracts and verifies the authenticated developer from the incoming request.
- * Supports:
- * 1. Cryptographically verified persistent session cookies (dear_you_session)
- * 2. Supabase SSR session cookies (sb-*-auth-token chunks via createServerClient)
- * 3. Authorization Bearer header tokens
+ * Unified, deny-by-default server-side user authenticator for API routes.
+ * Validates persistent session tokens, Supabase SSR cookies (with chunking),
+ * and Bearer tokens, enforces active (non-suspended) account status, and verifies
+ * developer privileges strictly on the server.
  */
-export async function getAuthenticatedDeveloper(
+export async function resolveAuthenticatedUserFromRequest(
   request: NextRequest
-): Promise<{ isDeveloper: boolean; userId?: string; email?: string }> {
+): Promise<AuthenticatedRequestUser> {
   let candidateUserId: string | null = null;
   let candidateEmail: string | null = null;
 
@@ -64,56 +90,101 @@ export async function getAuthenticatedDeveloper(
       } = await supabase.auth.getUser();
 
       if (user?.id) {
-        candidateUserId = user.id;
-        candidateEmail = user.email || candidateEmail || null;
+        candidateUserId = candidateUserId || user.id;
+        candidateEmail = candidateEmail || user.email || null;
       }
-    } catch (ssrErr) {
+    } catch {
       // Non-blocking fallback
     }
   }
 
   // 3. Check Supabase auth header or bearer token
   const authHeader = request.headers.get('authorization');
-  let authHeaderToken = '';
-  if (authHeader?.startsWith('Bearer ')) {
-    authHeaderToken = authHeader.replace('Bearer ', '').trim();
+  if (authHeader?.startsWith('Bearer ') && (!candidateUserId || !candidateEmail)) {
+    const authHeaderToken = authHeader.replace('Bearer ', '').trim();
+    if (authHeaderToken) {
+      try {
+        const supabaseAdmin = createAdminClient();
+        const { data: authUser } = await supabaseAdmin.auth.getUser(authHeaderToken);
+        if (authUser?.user?.id) {
+          candidateUserId = candidateUserId || authUser.user.id;
+          candidateEmail = candidateEmail || authUser.user.email || null;
+        }
+      } catch {}
+    }
   }
 
-  if (authHeaderToken && (!candidateUserId || !candidateEmail)) {
+  if (!candidateUserId) {
+    return { authenticated: false, isDeveloper: false };
+  }
+
+  // 4. Enforce account suspension check against admin_users
+  if (isValidUuid(candidateUserId)) {
     try {
       const supabaseAdmin = createAdminClient();
-      const { data: authUser } = await supabaseAdmin.auth.getUser(authHeaderToken);
-      if (authUser?.user?.id) {
-        candidateUserId = authUser.user.id;
-        if (authUser.user.email) candidateEmail = authUser.user.email;
+      const { data: dbUser } = await supabaseAdmin
+        .from('admin_users')
+        .select('email, account_status')
+        .eq('id', candidateUserId)
+        .maybeSingle();
+
+      if (dbUser) {
+        if (dbUser.account_status === 'suspended') {
+          return {
+            authenticated: false,
+            suspended: true,
+            userId: candidateUserId,
+            email: dbUser.email || candidateEmail || undefined,
+            isDeveloper: false,
+          };
+        }
+        if (!candidateEmail && dbUser.email) {
+          candidateEmail = dbUser.email;
+        }
       }
     } catch {}
   }
 
-  // 4. Validate developer role if candidate identity was resolved
-  try {
-    if (candidateUserId || candidateEmail) {
-      const roleCheck = await verifyDeveloperRole({
-        userId: candidateUserId || undefined,
-        email: candidateEmail || undefined,
-      });
-      if (roleCheck.isDeveloper) {
-        return {
-          isDeveloper: true,
-          userId: roleCheck.userId || candidateUserId || undefined,
-          email: roleCheck.email || candidateEmail || undefined,
-        };
-      }
-    }
-  } catch (err) {
-    console.warn('Developer authentication check note:', err);
-  }
+  // 5. Verify developer role strictly server-side
+  const devCheck = await verifyDeveloperRole({
+    userId: candidateUserId,
+    email: candidateEmail || undefined,
+  });
 
-  return { isDeveloper: false };
+  const resolvedEmail = (devCheck.email || candidateEmail || '').toLowerCase().trim() || undefined;
+  const resolvedId = devCheck.userId || candidateUserId;
+
+  return {
+    authenticated: true,
+    suspended: false,
+    userId: resolvedId,
+    email: resolvedEmail,
+    role: devCheck.isDeveloper ? 'developer' : 'creator',
+    isDeveloper: devCheck.isDeveloper,
+  };
 }
 
 /**
- * Verifies developer authorization on the server using database role enforcement
+ * Extracts and verifies the authenticated developer from the incoming request.
+ * Deny-by-default: returns `{ isDeveloper: false }` for unauthenticated, suspended, or creator users.
+ */
+export async function getAuthenticatedDeveloper(
+  request: NextRequest
+): Promise<{ isDeveloper: boolean; userId?: string; email?: string }> {
+  const user = await resolveAuthenticatedUserFromRequest(request);
+  if (!user.authenticated || user.suspended || !user.isDeveloper) {
+    return { isDeveloper: false };
+  }
+
+  return {
+    isDeveloper: true,
+    userId: user.userId,
+    email: user.email,
+  };
+}
+
+/**
+ * Verifies developer authorization on the server using strict database role & allowlist enforcement.
  */
 export async function verifyDeveloperRole(
   identifier: { userId?: string; email?: string }
@@ -125,15 +196,15 @@ export async function verifyDeveloperRole(
 }> {
   const { userId, email } = identifier;
   const cleanEmail = email?.trim().toLowerCase();
-
-  // Fast-path email safety check
   const isDesignatedEmail = cleanEmail ? isAuthorizedDeveloperEmail(cleanEmail) : false;
+
+  let explicitlyDeniedByDatabase = false;
 
   try {
     const supabaseAdmin = createAdminClient();
 
-    // 1. If we have userId, query admin_users by ID
-    if (userId) {
+    // 1. If we have a valid UUID userId, query admin_users and auth.users
+    if (userId && isValidUuid(userId)) {
       const { data: adminRecord, error: dbErr } = await supabaseAdmin
         .from('admin_users')
         .select('id, email, role, account_status')
@@ -152,16 +223,22 @@ export async function verifyDeveloperRole(
             role: adminRecord.role,
           };
         }
+
+        // Explicitly denied (e.g. suspended or non-developer role in database)
+        explicitlyDeniedByDatabase = true;
+        return { isDeveloper: false };
       }
 
-      // 2. Also check auth.users app_metadata
+      // 2. Also inspect auth.users record
       const { data: authUser, error: authErr } = await supabaseAdmin.auth.admin.getUserById(userId);
       if (!authErr && authUser?.user) {
         const authEmail = authUser.user.email?.toLowerCase();
+        const isConfirmed = Boolean(authUser.user.email_confirmed_at);
         const authRole = authUser.user.app_metadata?.role;
         if (
-          (authRole === 'developer' || authUser.user.app_metadata?.is_super_admin) &&
-          isAuthorizedDeveloperEmail(authEmail)
+          isConfirmed &&
+          isAuthorizedDeveloperEmail(authEmail) &&
+          (authRole === 'developer' || authUser.user.app_metadata?.is_super_admin || isDesignatedEmail)
         ) {
           return {
             isDeveloper: true,
@@ -170,36 +247,40 @@ export async function verifyDeveloperRole(
             role: 'developer',
           };
         }
+        return { isDeveloper: false };
       }
     }
 
-    // 3. If we only have email, query admin_users by email
-    if (cleanEmail && isDesignatedEmail) {
-      const { data: adminRecord } = await supabaseAdmin
+    // 3. Query admin_users by email if email matches developer allowlist
+    if (!explicitlyDeniedByDatabase && cleanEmail && isDesignatedEmail) {
+      const { data: adminRecord, error: emailErr } = await supabaseAdmin
         .from('admin_users')
         .select('id, email, role, account_status')
         .eq('email', cleanEmail)
         .maybeSingle();
 
-      if (adminRecord && adminRecord.role === 'developer' && adminRecord.account_status === 'active') {
-        return {
-          isDeveloper: true,
-          email: adminRecord.email,
-          userId: adminRecord.id,
-          role: adminRecord.role,
-        };
+      if (!emailErr && adminRecord) {
+        if (adminRecord.role === 'developer' && adminRecord.account_status === 'active') {
+          return {
+            isDeveloper: true,
+            email: adminRecord.email,
+            userId: adminRecord.id,
+            role: adminRecord.role,
+          };
+        }
+        return { isDeveloper: false };
       }
     }
   } catch (err) {
     console.warn('Developer role verification fallback:', err);
   }
 
-  // Defense-in-depth: If designated email matches in offline/mock mode
-  if (isDesignatedEmail) {
+  // Only allow designated email fallback if caller has a verified userId, DB did not deny, and outside production
+  if (!explicitlyDeniedByDatabase && isDesignatedEmail && userId && process.env.NODE_ENV !== 'production') {
     return {
       isDeveloper: true,
       email: cleanEmail,
-      userId: userId || 'designated-dev',
+      userId,
       role: 'developer',
     };
   }
@@ -247,44 +328,66 @@ export async function logDeveloperAction(params: {
 }
 
 /**
- * Verifies if an incoming request is from the authenticated owner of the gift
- * or an authorized platform developer/super admin. Used to safely authorize
+ * Verifies if an incoming request is from the authenticated active owner of the gift
+ * or an authorized active platform developer. Used to safely authorize
  * creator live previews without requiring recipient passwords.
+ * Deny-by-default.
  */
 export async function isAuthorizedPreviewUser(
   request: NextRequest,
   giftOwnerId?: string
 ): Promise<{ isAuthorized: boolean; userId?: string; isOwner?: boolean; isDeveloper?: boolean }> {
-  // 1. Check custom persistent session cookie
+  const user = await resolveAuthenticatedUserFromRequest(request);
+  if (!user.authenticated || user.suspended || !user.userId) {
+    return { isAuthorized: false };
+  }
+
+  const isOwner = Boolean(giftOwnerId && user.userId === giftOwnerId);
+  const isDeveloper = Boolean(user.isDeveloper);
+
+  if (isOwner || isDeveloper) {
+    return {
+      isAuthorized: true,
+      userId: user.userId,
+      isOwner,
+      isDeveloper,
+    };
+  }
+
+  return { isAuthorized: false };
+}
+
+/**
+ * Revokes the current persistent session token (`jti`) and, on global logout,
+ * invalidates all persistent + Supabase Auth sessions for the resolved caller.
+ */
+export async function revokeGlobalSessionForRequest(
+  request: NextRequest,
+  globalLogout: boolean = true
+): Promise<void> {
   const sessionCookie = request.cookies.get(SESSION_COOKIE_NAME)?.value;
   if (sessionCookie) {
-    const check = await verifySessionExpiryToken(sessionCookie);
-    if (check.valid && check.userId) {
-      const isOwner = !!(giftOwnerId && check.userId === giftOwnerId);
-      const isDev = check.role === 'developer' || isAuthorizedDeveloperEmail(check.email);
-      if (isOwner || isDev) {
-        return {
-          isAuthorized: true,
-          userId: check.userId,
-          isOwner,
-          isDeveloper: isDev,
-        };
-      }
+    const tokenInfo = await verifySessionExpiryToken(sessionCookie);
+    if (tokenInfo.jti) {
+      revokeSessionToken(tokenInfo.jti, tokenInfo.expiresAt);
     }
   }
 
-  // 2. Check Supabase Auth Bearer token / dev session
-  try {
-    const dev = await getAuthenticatedDeveloper(request);
-    if (dev.isDeveloper) {
-      return {
-        isAuthorized: true,
-        userId: dev.userId,
-        isOwner: !!(giftOwnerId && dev.userId === giftOwnerId),
-        isDeveloper: true,
-      };
-    }
-  } catch {}
+  if (!globalLogout) {
+    return;
+  }
 
-  return { isAuthorized: false };
+  const user = await resolveAuthenticatedUserFromRequest(request);
+  if (!user.authenticated || !user.userId) {
+    return;
+  }
+
+  revokeAllUserSessions(user.userId);
+
+  try {
+    const supabaseAdmin = createAdminClient();
+    await supabaseAdmin.auth.admin.signOut(user.userId, 'global');
+  } catch (revokeErr) {
+    console.warn('Global session revocation note:', revokeErr);
+  }
 }

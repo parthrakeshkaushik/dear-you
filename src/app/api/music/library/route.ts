@@ -1,7 +1,27 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { z } from 'zod';
 import { DEAR_YOU_MUSIC_LIBRARY, MusicTrack } from '@/config/music-library';
 import { createAdminClient } from '@/lib/supabase/admin';
-import { getVerifiedUserFromCookies } from '@/lib/auth/server-auth';
+import { getAuthenticatedDeveloper } from '@/lib/auth/roles';
+import { isSafeRemoteAssetUrl } from '@/lib/security/path-and-url';
+
+const musicTrackSchema = z.object({
+  id: z.string().trim().min(1).max(120).regex(/^[a-zA-Z0-9_-]+$/).optional(),
+  title: z.string().trim().min(1).max(120),
+  category: z.string().trim().min(1).max(60),
+  duration: z.coerce.number().finite().positive().max(3600),
+  artist: z.string().trim().max(100).optional(),
+  attribution: z.string().trim().max(240).nullable().optional(),
+  audio_url: z.string().trim().min(1).max(500).refine(
+    (val) =>
+      (/^\/audio\/[a-zA-Z0-9._/-]+$/.test(val) && !val.includes('..')) ||
+      isSafeRemoteAssetUrl(val),
+    { message: 'audio_url must be a valid /audio/ path or safe HTTPS URL' }
+  ),
+  description: z.string().trim().max(500).nullable().optional(),
+  is_active: z.boolean().optional(),
+  display_order: z.coerce.number().int().min(0).max(10000).optional(),
+});
 
 /**
  * GET /api/music/library
@@ -69,17 +89,21 @@ export async function GET(request: NextRequest) {
  */
 export async function POST(request: NextRequest) {
   try {
-    const user = await getVerifiedUserFromCookies();
-    if (!user || user.role !== 'developer') {
+    const authCheck = await getAuthenticatedDeveloper(request);
+    if (!authCheck.isDeveloper) {
       return NextResponse.json({ error: 'Unauthorized. Developer privileges required.' }, { status: 403 });
     }
 
     const body = await request.json().catch(() => ({}));
-    const { id, title, category, duration, artist, attribution, audio_url, description, is_active, display_order } = body;
-
-    if (!title || !category || !duration || !audio_url) {
-      return NextResponse.json({ error: 'Missing required track fields.' }, { status: 400 });
+    const parsed = musicTrackSchema.safeParse(body);
+    if (!parsed.success) {
+      return NextResponse.json(
+        { error: 'Invalid structured track payload.', issues: parsed.error.issues },
+        { status: 400 }
+      );
     }
+
+    const { id, title, category, duration, artist, attribution, audio_url, description, is_active, display_order } = parsed.data;
 
     const trackId = id || `lib-${title.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`;
 

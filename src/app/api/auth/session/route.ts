@@ -4,73 +4,85 @@ import { createAdminClient } from '@/lib/supabase/admin';
 import {
   signSessionExpiryToken,
   verifySessionExpiryToken,
+  revokeSessionToken,
   setSessionCookies,
   clearSessionCookies,
   DEFAULT_SESSION_DAYS,
   SESSION_COOKIE_NAME,
   SessionDurationDays,
 } from '@/lib/auth/persistent-session';
-import { isAuthorizedDeveloperEmail } from '@/lib/auth/roles';
+import { consumeRateLimit, getClientIp } from '@/lib/security/rate-limiter';
+import {
+  isAuthorizedDeveloperEmail,
+  resolveAuthenticatedUserFromRequest,
+  revokeGlobalSessionForRequest,
+  verifyDeveloperRole,
+} from '@/lib/auth/roles';
 
 export const dynamic = 'force-dynamic';
 
 /**
  * POST /api/auth/session
  * Establishes or refreshes persistent session cookies with chosen duration (7 or 14 days).
+ * Deny-by-default: Requires a server-verified authenticated user session (Supabase SSR cookie,
+ * Bearer token, or valid existing persistent session). Never trusts client-supplied userId/email/role.
  */
 export async function POST(request: NextRequest) {
   try {
-    const body = await request.json();
-    const { userId, rememberDays = DEFAULT_SESSION_DAYS } = body;
-
-    if (!userId || typeof userId !== 'string') {
-      return NextResponse.json({ error: 'User ID is required to establish session.' }, { status: 400 });
+    const ip = getClientIp(request);
+    const rate = consumeRateLimit(`sess_mint:${ip}`, 20, 5 * 60 * 1000);
+    if (!rate.allowed) {
+      return NextResponse.json(
+        { error: `Too many session requests. Please wait ${rate.retryAfterSeconds} seconds.` },
+        { status: 429 }
+      );
     }
 
+    const authUser = await resolveAuthenticatedUserFromRequest(request);
+    if (authUser.suspended) {
+      return NextResponse.json(
+        { error: 'Account suspended. Contact platform support.' },
+        { status: 403 }
+      );
+    }
+
+    if (!authUser.authenticated || !authUser.userId) {
+      return NextResponse.json(
+        { error: 'Unauthorized: Valid authentication session required to establish session.' },
+        { status: 401 }
+      );
+    }
+
+    const body = await request.json().catch(() => ({}));
+    const { rememberDays = DEFAULT_SESSION_DAYS } = body;
     const validatedDays: SessionDurationDays = rememberDays === 7 ? 7 : 14;
 
-    let userEmail = body.email ? String(body.email).trim().toLowerCase() : undefined;
-    let userRole = body.role ? String(body.role).trim().toLowerCase() : undefined;
+    const verifiedUserId = authUser.userId;
+    const verifiedEmail = authUser.email;
+    const verifiedRole = authUser.isDeveloper ? 'developer' : 'creator';
 
-    // Resolve email and role if omitted
-    if (!userEmail || !userRole) {
-      try {
-        const supabaseAdmin = createAdminClient();
-        const { data: adminRecord } = await supabaseAdmin
-          .from('admin_users')
-          .select('email, role')
-          .eq('id', userId)
-          .maybeSingle();
-
-        if (adminRecord) {
-          if (!userEmail && adminRecord.email) userEmail = adminRecord.email.toLowerCase();
-          if (!userRole && adminRecord.role) userRole = adminRecord.role.toLowerCase();
-        } else {
-          const { data: authData } = await supabaseAdmin.auth.admin.getUserById(userId);
-          if (authData?.user) {
-            if (!userEmail && authData.user.email) userEmail = authData.user.email.toLowerCase();
-            if (!userRole) {
-              userRole = authData.user.app_metadata?.role || authData.user.user_metadata?.role || 'creator';
-            }
-          }
-        }
-      } catch (lookupErr) {
-        console.warn('Identity lookup note in session API:', lookupErr);
+    // Rotate prior session cookie JTI to prevent session fixation / old token replay
+    const oldSessionCookie = request.cookies.get(SESSION_COOKIE_NAME)?.value;
+    if (oldSessionCookie) {
+      const prev = await verifySessionExpiryToken(oldSessionCookie);
+      if (prev.jti) {
+        revokeSessionToken(prev.jti, prev.expiresAt);
       }
     }
 
     const { token, expiresAt, maxAgeSeconds } = await signSessionExpiryToken(
-      userId,
+      verifiedUserId,
       validatedDays,
-      userEmail,
-      userRole
+      verifiedEmail,
+      verifiedRole
     );
 
     const response = NextResponse.json({
       success: true,
-      userId,
-      email: userEmail,
-      role: userRole,
+      userId: verifiedUserId,
+      email: verifiedEmail,
+      role: verifiedRole,
+      isDeveloper: authUser.isDeveloper,
       rememberDays: validatedDays,
       expiresAt: new Date(expiresAt).toISOString(),
       message: `Persistent session established for ${validatedDays} days.`,
@@ -105,32 +117,45 @@ export async function GET(request: NextRequest) {
         const daysRemaining = Math.max(0, Math.round((msRemaining / (24 * 60 * 60 * 1000)) * 10) / 10);
 
         let displayName: string | null = null;
+        let resolvedEmail = check.email;
+        let isSuspended = false;
         try {
           const supabaseAdmin = createAdminClient();
           const { data: userRec } = await supabaseAdmin
             .from('admin_users')
-            .select('display_name')
+            .select('display_name, email, account_status')
             .eq('id', check.userId)
             .maybeSingle();
+          if (userRec?.account_status === 'suspended') {
+            isSuspended = true;
+          }
           if (userRec?.display_name) {
             displayName = userRec.display_name;
           }
+          if (!resolvedEmail && userRec?.email) {
+            resolvedEmail = userRec.email;
+          }
         } catch {}
 
-        const isDev =
-          check.role === 'developer' ||
-          isAuthorizedDeveloperEmail(check.email);
+        if (isSuspended) {
+          return NextResponse.json({ authenticated: false, suspended: true }, { status: 200 });
+        }
+
+        const devCheck = await verifyDeveloperRole({
+          userId: check.userId,
+          email: resolvedEmail,
+        });
 
         return NextResponse.json({
           authenticated: true,
           userId: check.userId,
-          email: check.email,
+          email: resolvedEmail,
           displayName,
-          role: isDev ? 'developer' : check.role,
+          role: devCheck.isDeveloper ? 'developer' : 'creator',
           rememberDays: check.days,
           expiresAt: new Date(check.expiresAt || 0).toISOString(),
           daysRemaining,
-          isDeveloper: isDev,
+          isDeveloper: devCheck.isDeveloper,
         });
       }
     }
@@ -154,36 +179,42 @@ export async function GET(request: NextRequest) {
 
       if (user?.id) {
         const email = (user.email || '').toLowerCase().trim();
-        const isDev =
-          isAuthorizedDeveloperEmail(email) ||
-          user.app_metadata?.role === 'developer';
-
         let displayName: string | null =
           user.user_metadata?.display_name ||
           user.user_metadata?.full_name ||
           null;
+        let isSuspended = false;
 
         try {
           const supabaseAdmin = createAdminClient();
           const { data: userRec } = await supabaseAdmin
             .from('admin_users')
-            .select('display_name')
+            .select('display_name, account_status')
             .eq('id', user.id)
             .maybeSingle();
+          if (userRec?.account_status === 'suspended') {
+            isSuspended = true;
+          }
           if (userRec?.display_name) {
             displayName = userRec.display_name;
           }
         } catch {}
+
+        if (isSuspended) {
+          return NextResponse.json({ authenticated: false, suspended: true }, { status: 200 });
+        }
+
+        const devCheck = await verifyDeveloperRole({ userId: user.id, email });
 
         return NextResponse.json({
           authenticated: true,
           userId: user.id,
           email,
           displayName,
-          role: isDev ? 'developer' : 'creator',
+          role: devCheck.isDeveloper ? 'developer' : 'creator',
           rememberDays: 14,
           daysRemaining: 14,
-          isDeveloper: isDev,
+          isDeveloper: devCheck.isDeveloper,
         });
       }
     } catch (ssrErr) {
@@ -191,8 +222,8 @@ export async function GET(request: NextRequest) {
     }
 
     return NextResponse.json({ authenticated: false }, { status: 200 });
-  } catch (error: any) {
-    return NextResponse.json({ authenticated: false, error: error.message }, { status: 200 });
+  } catch {
+    return NextResponse.json({ authenticated: false }, { status: 200 });
   }
 }
 
@@ -203,7 +234,6 @@ export async function GET(request: NextRequest) {
 export async function DELETE(request: NextRequest) {
   try {
     const globalLogout = request.nextUrl.searchParams.get('global') === 'true';
-    const sessionCookie = request.cookies.get(SESSION_COOKIE_NAME)?.value;
 
     const response = NextResponse.json({
       success: true,
@@ -212,20 +242,10 @@ export async function DELETE(request: NextRequest) {
         : 'Logged out successfully.',
     });
 
-    clearSessionCookies(response);
+    // Always revoke current token JTI; revoke all devices/Supabase sessions when globalLogout is true
+    await revokeGlobalSessionForRequest(request, globalLogout);
 
-    // If global logout requested, revoke all active sessions in Supabase Auth
-    if (globalLogout && sessionCookie) {
-      const check = await verifySessionExpiryToken(sessionCookie);
-      if (check.userId) {
-        try {
-          const supabaseAdmin = createAdminClient();
-          await supabaseAdmin.auth.admin.signOut(check.userId, 'global');
-        } catch (revokeErr) {
-          console.warn('Global session revocation note:', revokeErr);
-        }
-      }
-    }
+    clearSessionCookies(response);
 
     return response;
   } catch (error: any) {

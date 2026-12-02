@@ -6,6 +6,7 @@
  */
 
 import nodemailer from 'nodemailer';
+import { escapeHtml } from './html-escape.mjs';
 
 export interface RecoveryDispatchResult {
   success: boolean;
@@ -19,6 +20,8 @@ export interface RecoveryDispatchResult {
  * Builds the responsive, branded HTML email template for password recovery.
  */
 export function buildRecoveryEmailHtml(actionLink: string, recipientEmail: string): string {
+  const safeHref = /^https?:\/\//i.test(actionLink) ? escapeHtml(actionLink) : '#';
+  const safeEmail = escapeHtml(recipientEmail);
   return `
 <!DOCTYPE html>
 <html lang="en">
@@ -65,7 +68,7 @@ export function buildRecoveryEmailHtml(actionLink: string, recipientEmail: strin
                 Reset Your Password
               </h2>
               <p style="font-size: 14px; line-height: 1.6; color: #4B5563; margin: 0 0 12px 0;">
-                We received a request to reset the password for your Dear You account (<strong>${recipientEmail}</strong>).
+                We received a request to reset the password for your Dear You account (<strong>${safeEmail}</strong>).
               </p>
               <p style="font-size: 14px; line-height: 1.6; color: #4B5563; margin: 0;">
                 Click the button below to choose a new password and regain access to your Gift Creator Studio:
@@ -80,7 +83,7 @@ export function buildRecoveryEmailHtml(actionLink: string, recipientEmail: strin
                 <tr>
                   <td align="center" style="border-radius: 9999px; background: linear-gradient(135deg, #7C3AED 0%, #6D28D9 100%);">
                     <a
-                      href="${actionLink}"
+                      href="${safeHref}"
                       target="_blank"
                       rel="noopener noreferrer"
                       style="display: inline-block; padding: 14px 36px; font-size: 14px; font-weight: 600; color: #FFFFFF; text-decoration: none; border-radius: 9999px; letter-spacing: 0.2px;"
@@ -106,7 +109,7 @@ export function buildRecoveryEmailHtml(actionLink: string, recipientEmail: strin
                 If the button above does not work, copy and paste this link into your browser:
               </p>
               <p style="font-size: 11px; word-break: break-all; color: #7C3AED; margin: 0; font-family: monospace;">
-                <a href="${actionLink}" style="color: #7C3AED; text-decoration: underline;">${actionLink}</a>
+                <a href="${safeHref}" style="color: #7C3AED; text-decoration: underline;">${safeHref}</a>
               </p>
             </td>
           </tr>

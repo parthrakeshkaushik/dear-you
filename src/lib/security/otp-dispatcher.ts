@@ -12,6 +12,7 @@
  */
 
 import nodemailer from 'nodemailer';
+import { escapeHtml } from './html-escape.mjs';
 
 export interface DispatchResult {
   success: boolean;
@@ -25,6 +26,8 @@ export interface DispatchResult {
  * Builds a responsive, branded HTML email template for Dear You OTPs.
  */
 function buildOtpEmailHtml(displayName: string, otpCode: string): string {
+  const safeName = escapeHtml(displayName || 'Gift Creator');
+  const safeOtp = escapeHtml(otpCode);
   return `
 <!DOCTYPE html>
 <html>
@@ -57,7 +60,7 @@ function buildOtpEmailHtml(displayName: string, otpCode: string): string {
           <tr>
             <td style="padding-bottom: 24px; text-align: left;">
               <p style="font-size: 15px; line-height: 1.6; color: #374151; margin: 0 0 12px 0;">
-                Hello <strong>${displayName || 'Gift Creator'}</strong>,
+                Hello <strong>${safeName}</strong>,
               </p>
               <p style="font-size: 14px; line-height: 1.6; color: #4B5563; margin: 0;">
                 Here is your 6-digit verification code to authenticate your account and launch your Gift Creator Studio:
@@ -69,10 +72,10 @@ function buildOtpEmailHtml(displayName: string, otpCode: string): string {
           <tr>
             <td align="center" style="padding: 20px 0;">
               <div style="background-color: #FBF9FE; border: 2px dashed #DDD6FE; border-radius: 16px; padding: 18px 24px; display: inline-block; letter-spacing: 8px; font-family: 'Courier New', Courier, monospace; font-size: 32px; font-weight: bold; color: #6D28D9;">
-                ${otpCode}
+                ${safeOtp}
               </div>
               <p style="font-size: 12px; color: #6B7280; margin: 12px 0 0 0;">
-                ⏱ This code is valid for <strong>10 minutes</strong>.
+                ⏱ This code is valid for <strong>5 minutes</strong>.
               </p>
             </td>
           </tr>

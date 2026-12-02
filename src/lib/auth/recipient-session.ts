@@ -1,8 +1,55 @@
 import { SignJWT, jwtVerify } from 'jose';
 
-const JWT_SECRET = new TextEncoder().encode(
-  process.env.RECIPIENT_JWT_SECRET || 'dear-you-recipient-super-secret-key-32-chars-long'
-);
+export const RECIPIENT_JWT_ISSUER = 'urn:dearyou:gift-access';
+export const RECIPIENT_JWT_AUDIENCE = 'dear-you-recipient';
+export const RECIPIENT_JWT_PURPOSE = 'recipient_gift_access';
+const RECIPIENT_KEY_DOMAIN = 'dear-you:domain:recipient-gift:v1';
+
+const globalForDevRecipientSecret = globalThis as typeof globalThis & {
+  __dyDevRecipientSecret?: Uint8Array;
+  __dyDerivedRecipientCache?: { raw: string; key: Uint8Array };
+};
+
+async function deriveRecipientDomainKey(rawSecret: string): Promise<Uint8Array> {
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    'raw',
+    enc.encode(rawSecret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const sig = await crypto.subtle.sign('HMAC', key, enc.encode(RECIPIENT_KEY_DOMAIN));
+  return new Uint8Array(sig);
+}
+
+async function getRecipientJwtSecret(): Promise<Uint8Array | null> {
+  if (typeof window !== 'undefined') {
+    throw new Error('recipient-session signing must only run in a server environment.');
+  }
+
+  const secret = process.env.RECIPIENT_JWT_SECRET?.trim();
+
+  if (secret && secret.length >= 16) {
+    if (globalForDevRecipientSecret.__dyDerivedRecipientCache?.raw === secret) {
+      return globalForDevRecipientSecret.__dyDerivedRecipientCache.key;
+    }
+    const derived = await deriveRecipientDomainKey(secret);
+    globalForDevRecipientSecret.__dyDerivedRecipientCache = { raw: secret, key: derived };
+    return derived;
+  }
+
+  if (process.env.NODE_ENV !== 'production') {
+    if (!globalForDevRecipientSecret.__dyDevRecipientSecret) {
+      const randomBytes = new Uint8Array(32);
+      crypto.getRandomValues(randomBytes);
+      globalForDevRecipientSecret.__dyDevRecipientSecret = randomBytes;
+    }
+    return globalForDevRecipientSecret.__dyDevRecipientSecret;
+  }
+
+  return null;
+}
 
 const COOKIE_NAME_PREFIX = 'dy_gift_session_';
 
@@ -10,43 +57,74 @@ export interface RecipientJWTPayload {
   giftId: string;
   slug: string;
   password_version: number;
+  purpose: string;
+  jti: string;
   iat: number;
   exp: number;
 }
 
 /**
  * Creates a cryptographically signed recipient access token bound to a specific
- * card ID, slug, and password_version.
+ * card ID, slug, password_version, issuer, audience, and explicit token purpose.
  */
 export async function createRecipientToken(
   giftId: string,
   slug: string,
   passwordVersion: number = 1
 ): Promise<string> {
+  const secret = await getRecipientJwtSecret();
+  if (!secret) {
+    throw new Error('Recipient JWT secret is not configured.');
+  }
+  const jti = crypto.randomUUID();
   return await new SignJWT({
     giftId,
     slug,
     password_version: Number(passwordVersion || 1),
+    purpose: RECIPIENT_JWT_PURPOSE,
   })
     .setProtectedHeader({ alg: 'HS256' })
+    .setIssuer(RECIPIENT_JWT_ISSUER)
+    .setAudience(RECIPIENT_JWT_AUDIENCE)
+    .setJti(jti)
     .setIssuedAt()
     .setExpirationTime('7d') // Valid for 7 days unless revoked by password change
-    .sign(JWT_SECRET);
+    .sign(secret);
 }
 
 /**
- * Verifies the recipient access token.
- * If the creator has updated the card password, the card's password_version
- * will have incremented, making any older token immediately invalid and revoked.
+ * Verifies the recipient access token using an explicit HS256 algorithm allowlist,
+ * strict issuer/audience/purpose validation, and password_version revocation checks.
  */
 export async function verifyRecipientToken(
   token: string,
   expectedGiftId: string,
-  expectedPasswordVersion: number = 1
+  expectedPasswordVersion: number = 1,
+  expectedSlug?: string
 ): Promise<{ valid: boolean; passwordRevoked?: boolean }> {
+  if (!token || typeof token !== 'string' || token.trim().length === 0) {
+    return { valid: false };
+  }
   try {
-    const { payload } = await jwtVerify(token, JWT_SECRET);
+    const secret = await getRecipientJwtSecret();
+    if (!secret) {
+      return { valid: false };
+    }
+    const { payload } = await jwtVerify(token.trim(), secret, {
+      algorithms: ['HS256'],
+      issuer: RECIPIENT_JWT_ISSUER,
+      audience: RECIPIENT_JWT_AUDIENCE,
+      requiredClaims: ['jti', 'iat', 'exp', 'purpose'],
+      clockTolerance: 5,
+    });
+
+    if (payload.purpose !== RECIPIENT_JWT_PURPOSE) {
+      return { valid: false };
+    }
     if (payload.giftId !== expectedGiftId) {
+      return { valid: false };
+    }
+    if (expectedSlug && payload.slug !== expectedSlug) {
       return { valid: false };
     }
 

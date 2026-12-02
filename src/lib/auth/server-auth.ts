@@ -1,20 +1,23 @@
 import { cookies, headers } from 'next/headers';
+import { createServerClient } from '@supabase/ssr';
 import { createAdminClient } from '@/lib/supabase/admin';
 import {
   verifySessionExpiryToken,
   SESSION_COOKIE_NAME,
 } from '@/lib/auth/persistent-session';
-import { isAuthorizedDeveloperEmail, verifyDeveloperRole } from '@/lib/auth/roles';
+import { verifyDeveloperRole } from '@/lib/auth/roles';
+import { isValidUuid } from '@/lib/security/path-and-url';
 
 export interface VerifiedUser {
   id: string;
   email?: string;
-  role?: 'developer' | 'creator' | 'user';
+  role: 'developer' | 'creator';
 }
 
 /**
- * Resolves the authenticated user from cookies and authorization headers.
- * Supports persistent session tokens, Supabase SSR cookies, and Bearer tokens.
+ * Resolves the authenticated, active user from cookies and authorization headers.
+ * Supports persistent session tokens, Supabase SSR chunked cookies, and Bearer tokens.
+ * Enforces suspension checks and server-side developer role verification (deny-by-default).
  */
 export async function getVerifiedUserFromCookies(): Promise<VerifiedUser | null> {
   let candidateUserId: string | null = null;
@@ -33,36 +36,44 @@ export async function getVerifiedUserFromCookies(): Promise<VerifiedUser | null>
       }
     }
 
-    // 2. Check Supabase auth bearer header if available
-    const headerStore = await headers();
-    const authHeader = headerStore.get('authorization');
-    if (!candidateUserId && authHeader?.startsWith('Bearer ')) {
-      const token = authHeader.replace('Bearer ', '').trim();
-      const supabaseAdmin = createAdminClient();
-      const { data: { user } } = await supabaseAdmin.auth.getUser(token);
-      if (user?.id) {
-        candidateUserId = user.id;
-        candidateEmail = user.email || null;
-      }
+    // 2. Check Supabase SSR session cookies via createServerClient (supports chunked cookies)
+    if (!candidateUserId || !candidateEmail) {
+      try {
+        const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || 'https://placeholder.supabase.co';
+        const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || 'placeholder-anon-key';
+        const supabase = createServerClient(supabaseUrl, supabaseAnonKey, {
+          cookies: {
+            getAll() {
+              return cookieStore.getAll();
+            },
+          },
+        });
+        const {
+          data: { user },
+        } = await supabase.auth.getUser();
+        if (user?.id) {
+          candidateUserId = candidateUserId || user.id;
+          candidateEmail = candidateEmail || user.email || null;
+        }
+      } catch {}
     }
 
-    // 3. Check Supabase SSR session cookie chunks
+    // 3. Check Supabase auth bearer header if available
     if (!candidateUserId) {
-      const allCookies = cookieStore.getAll();
-      const authCookie = allCookies.find((c) => c.name.includes('-auth-token'));
-      if (authCookie) {
-        try {
-          const parsed = JSON.parse(decodeURIComponent(authCookie.value));
-          const accessToken = Array.isArray(parsed) ? parsed[0] : parsed?.access_token;
-          if (accessToken && typeof accessToken === 'string') {
-            const supabaseAdmin = createAdminClient();
-            const { data: { user } } = await supabaseAdmin.auth.getUser(accessToken);
-            if (user?.id) {
-              candidateUserId = user.id;
-              candidateEmail = user.email || null;
-            }
+      const headerStore = await headers();
+      const authHeader = headerStore.get('authorization');
+      if (authHeader?.startsWith('Bearer ')) {
+        const token = authHeader.replace('Bearer ', '').trim();
+        if (token) {
+          const supabaseAdmin = createAdminClient();
+          const {
+            data: { user },
+          } = await supabaseAdmin.auth.getUser(token);
+          if (user?.id) {
+            candidateUserId = user.id;
+            candidateEmail = user.email || null;
           }
-        } catch {}
+        }
       }
     }
   } catch (err) {
@@ -73,23 +84,34 @@ export async function getVerifiedUserFromCookies(): Promise<VerifiedUser | null>
     return null;
   }
 
-  // Determine user role
-  let isDev = false;
-  if (candidateEmail && isAuthorizedDeveloperEmail(candidateEmail)) {
-    isDev = true;
-  } else {
+  // Enforce suspension check against admin_users
+  if (isValidUuid(candidateUserId)) {
     try {
-      const devCheck = await verifyDeveloperRole({
-        userId: candidateUserId,
-        email: candidateEmail || undefined,
-      });
-      isDev = !!devCheck.isDeveloper;
+      const supabaseAdmin = createAdminClient();
+      const { data: dbUser } = await supabaseAdmin
+        .from('admin_users')
+        .select('email, account_status')
+        .eq('id', candidateUserId)
+        .maybeSingle();
+
+      if (dbUser?.account_status === 'suspended') {
+        return null;
+      }
+      if (!candidateEmail && dbUser?.email) {
+        candidateEmail = dbUser.email;
+      }
     } catch {}
   }
 
-  return {
-    id: candidateUserId,
+  // Determine user role strictly server-side
+  const devCheck = await verifyDeveloperRole({
+    userId: candidateUserId,
     email: candidateEmail || undefined,
-    role: isDev ? 'developer' : 'creator',
+  });
+
+  return {
+    id: devCheck.userId || candidateUserId,
+    email: devCheck.email || candidateEmail || undefined,
+    role: devCheck.isDeveloper ? 'developer' : 'creator',
   };
 }

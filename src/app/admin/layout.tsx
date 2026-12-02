@@ -115,9 +115,7 @@ export default function AdminLayout({ children }: AdminLayoutProps) {
           if (sessData.authenticated && isMounted) {
             const email = (sessData.email || '').toLowerCase().trim();
             const isDev =
-              email === 'kaushikparth363@gmail.com' ||
-              email === 'kaushikparth353@gmail.com' ||
-              sessData.role === 'developer';
+              sessData.role === 'developer' || sessData.isDeveloper === true;
 
             setIsDeveloper(isDev);
             setProfile({
@@ -140,10 +138,7 @@ export default function AdminLayout({ children }: AdminLayoutProps) {
         } = await supabase.auth.getUser();
         if (user && isMounted) {
           const email = (user.email || '').toLowerCase().trim();
-          const isDev =
-            email === 'kaushikparth363@gmail.com' ||
-            email === 'kaushikparth353@gmail.com' ||
-            user.app_metadata?.role === 'developer';
+          const isDev = user.app_metadata?.role === 'developer';
 
           setIsDeveloper(isDev);
           setProfile({

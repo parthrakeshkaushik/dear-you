@@ -1,15 +1,9 @@
 import React from 'react';
 import { notFound, redirect } from 'next/navigation';
 import Link from 'next/link';
-import { cookies } from 'next/headers';
-import { MOCK_GIFTS } from '@/lib/mock-data';
 import { RecipientExperience } from '@/components/recipient/RecipientExperience';
-import { createAdminClient } from '@/lib/supabase/admin';
-import { createClient as createServerSupabase } from '@/lib/supabase/server';
-import { verifySessionExpiryToken, SESSION_COOKIE_NAME } from '@/lib/auth/persistent-session';
-import { isAuthorizedDeveloperEmail } from '@/lib/auth/roles';
+import { getVerifiedUserFromCookies } from '@/lib/auth/server-auth';
 import { getGiftWithChildCollections } from '@/lib/gifts/fetch-gift';
-import { Gift } from '@/types/gift';
 import { Eye, ArrowLeft } from 'lucide-react';
 
 interface PageProps {
@@ -21,52 +15,16 @@ interface PageProps {
 export default async function GiftPreviewPage({ params }: PageProps) {
   const { slug } = params;
 
-  // 1. Authenticate user from session cookies
-  const cookieStore = cookies();
-  const sessionCookie = cookieStore.get(SESSION_COOKIE_NAME)?.value;
+  // 1. Authenticate active user strictly server-side (enforces suspension + developer role verification)
+  const verifiedUser = await getVerifiedUserFromCookies();
 
-  let authenticatedUserId: string | null = null;
-  let authenticatedUserEmail: string | null = null;
-  let isDeveloper = false;
-
-  if (sessionCookie) {
-    const sessionCheck = await verifySessionExpiryToken(sessionCookie);
-    if (sessionCheck.valid && sessionCheck.userId) {
-      authenticatedUserId = sessionCheck.userId;
-      authenticatedUserEmail = sessionCheck.email || null;
-      if (
-        sessionCheck.role === 'developer' ||
-        isAuthorizedDeveloperEmail(authenticatedUserEmail)
-      ) {
-        isDeveloper = true;
-      }
-    }
-  }
-
-  // Fallback to Supabase SSR cookie session
-  if (!authenticatedUserId) {
-    try {
-      const supabase = createServerSupabase();
-      const {
-        data: { user },
-      } = await supabase.auth.getUser();
-      if (user) {
-        authenticatedUserId = user.id;
-        authenticatedUserEmail = user.email || null;
-        if (
-          user.app_metadata?.role === 'developer' ||
-          isAuthorizedDeveloperEmail(authenticatedUserEmail)
-        ) {
-          isDeveloper = true;
-        }
-      }
-    } catch {}
-  }
-
-  // If user is completely unauthenticated, redirect to login
-  if (!authenticatedUserId) {
+  // If user is completely unauthenticated or suspended, redirect to login
+  if (!verifiedUser) {
     redirect(`/login?redirect=/g/${encodeURIComponent(slug)}/preview`);
   }
+
+  const authenticatedUserId = verifiedUser.id;
+  const isDeveloper = verifiedUser.role === 'developer';
 
   // 2. Fetch gift with all child relational collections (sections, memories, timeline, letters, quiz, etc.)
   const gift = await getGiftWithChildCollections(slug);
@@ -76,7 +34,7 @@ export default async function GiftPreviewPage({ params }: PageProps) {
   }
 
   const isDemoCard = gift.is_demo === true || slug === 'demo' || slug === 'demo-gift';
-  const isOwner = gift.owner_id === authenticatedUserId;
+  const isOwner = Boolean(gift.owner_id && gift.owner_id === authenticatedUserId);
 
   // 3. Strict Server-Side Ownership Enforcement:
   // Only the gift's authenticated owner, an authorized platform developer, or the demo card can access preview
@@ -84,6 +42,8 @@ export default async function GiftPreviewPage({ params }: PageProps) {
     // Attempting to access another user's draft or gift preview is strictly denied
     notFound();
   }
+
+  const sanitizedGift = { ...gift, password_hash: undefined };
 
   return (
     <div className="relative min-h-screen">
@@ -100,7 +60,7 @@ export default async function GiftPreviewPage({ params }: PageProps) {
         </Link>
       </div>
 
-      <RecipientExperience gift={gift} initialUnlocked={true} isPreview={true} />
+      <RecipientExperience gift={sanitizedGift} initialUnlocked={true} isPreview={true} />
     </div>
   );
 }

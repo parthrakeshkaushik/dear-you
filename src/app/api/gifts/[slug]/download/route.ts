@@ -1,73 +1,176 @@
 import { NextRequest, NextResponse } from 'next/server';
 import JSZip from 'jszip';
-import { MOCK_GIFTS, MOCK_USERS } from '@/lib/mock-data';
+import { MOCK_GIFTS } from '@/lib/mock-data';
 import { checkGiftExpiry } from '@/lib/expiry';
 import { verifyRecipientToken, getRecipientCookieName } from '@/lib/auth/recipient-session';
 import { isAuthorizedPreviewUser } from '@/lib/auth/roles';
 import { generateOfflineCardHtml } from '@/lib/download/generate-offline-card';
 import { createAdminClient } from '@/lib/supabase/admin';
+import { unpackDatabaseGift } from '@/lib/gifts/access-control';
+import { isCreatorSuspended } from '@/lib/gifts/creator-status';
+import {
+  resolveSafePublicFilePath,
+  isSafeCustomStoragePath,
+  isSafeRemoteAssetUrl,
+  SAFE_REMOTE_ASSET_MIME_TYPES,
+} from '@/lib/security/path-and-url';
+import {
+  detectImageMagicBytes,
+  scanBufferForMalwareAndPolyglots,
+} from '@/lib/security/file-security.mjs';
+import { validateAudioBufferMagicBytes } from '@/lib/audio/audio-utils';
+import { loadCustomAudioBuffer } from '@/lib/audio/audio-storage-server';
 import { Gift } from '@/types/gift';
 import { getMusicTrackById, DEFAULT_LIBRARY_TRACK } from '@/config/music-library';
+import { consumeDistributedRateLimit, getClientIp } from '@/lib/security/rate-limiter';
+import { withConcurrencySlot } from '@/lib/security/request-guards';
+import { validateSlugParam } from '@/lib/security/query-validation';
 import fs from 'node:fs/promises';
-import fsSync from 'node:fs';
 import path from 'node:path';
+import dns from 'node:dns/promises';
+
+const MAX_REMOTE_ASSET_BYTES = 10 * 1024 * 1024; // 10 MB cap per external asset
+
+function verifyPackagedAssetBuffer(
+  buffer: Buffer,
+  declaredMime: string,
+  expectedKind: 'image' | 'audio'
+): { buffer: Buffer; contentType: string; ext: string } | null {
+  if (!buffer || buffer.length === 0 || buffer.length > MAX_REMOTE_ASSET_BYTES) {
+    return null;
+  }
+
+  const scan = scanBufferForMalwareAndPolyglots(buffer, expectedKind);
+  if (!scan.clean) {
+    return null;
+  }
+
+  if (expectedKind === 'audio') {
+    const audioCheck = validateAudioBufferMagicBytes(buffer);
+    if (!audioCheck.valid || !audioCheck.detectedFormat) {
+      return null;
+    }
+    return {
+      buffer,
+      contentType: audioCheck.detectedFormat === 'm4a' ? 'audio/mp4' : 'audio/mpeg',
+      ext: audioCheck.detectedFormat,
+    };
+  }
+
+  const imgCheck = detectImageMagicBytes(buffer, MAX_REMOTE_ASSET_BYTES);
+  if (!imgCheck.valid || !imgCheck.format || !imgCheck.mimeType) {
+    return null;
+  }
+
+  return {
+    buffer,
+    contentType: imgCheck.mimeType || declaredMime,
+    ext: imgCheck.format,
+  };
+}
 
 /**
- * Robust asset fetcher: handles base64 data URIs, local files in public/, and remote URLs.
+ * Robust asset fetcher: handles base64 data URIs, safe public files, and SSRF-checked remote URLs.
+ * Verifies decoded binary magic bytes and scans buffers before packaging into offline archives.
  */
 async function fetchAssetBuffer(
   assetUrl: string,
-  baseOrigin?: string
-): Promise<{ buffer: Buffer; contentType: string } | null> {
+  _baseOrigin?: string,
+  expectedKind: 'image' | 'audio' = 'image'
+): Promise<{ buffer: Buffer; contentType: string; ext: string } | null> {
   try {
     if (!assetUrl) return null;
 
-    // 1. Data URI
+    // 1. Data URI (passive raster image or audio base64 only — never SVG/HTML)
     if (assetUrl.startsWith('data:')) {
-      const commaIdx = assetUrl.indexOf(',');
-      if (commaIdx === -1) return null;
-      const meta = assetUrl.slice(0, commaIdx);
-      const base64Data = assetUrl.slice(commaIdx + 1);
-      const mimeMatch = meta.match(/data:([^;]+)/);
-      const contentType = mimeMatch ? mimeMatch[1] : 'image/jpeg';
-      return {
-        buffer: Buffer.from(base64Data, 'base64'),
-        contentType,
-      };
+      const match = assetUrl
+        .trim()
+        .match(/^data:((?:image\/(?:png|jpeg|jpg|webp|gif))|(?:audio\/(?:mpeg|mp3|mp4|x-m4a)));base64,([a-zA-Z0-9+/=]+)$/i);
+      if (!match) return null;
+
+      const declaredMime = match[1].toLowerCase();
+      const base64Data = match[2];
+      const estimatedBytes = Math.floor((base64Data.length * 3) / 4);
+      if (estimatedBytes > MAX_REMOTE_ASSET_BYTES + 64) {
+        return null;
+      }
+
+      const rawBuf = Buffer.from(base64Data, 'base64');
+      return verifyPackagedAssetBuffer(rawBuf, declaredMime, expectedKind);
     }
 
-    // 2. Local public file (e.g., /brand/logo.png)
+    // 2. Local public file (strictly confined inside public/)
     if (assetUrl.startsWith('/') && !assetUrl.startsWith('//')) {
-      try {
-        const fs = await import('fs/promises');
-        const path = await import('path');
-        const localPath = path.join(process.cwd(), 'public', assetUrl.replace(/^\//, ''));
-        const buffer = await fs.readFile(localPath);
-        const ext = path.extname(localPath).toLowerCase().replace('.', '');
-        const contentType = ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : 'image/jpeg';
-        return { buffer, contentType };
-      } catch {
-        if (baseOrigin) {
-          assetUrl = `${baseOrigin}${assetUrl}`;
-        } else {
+      const localPath = resolveSafePublicFilePath(assetUrl);
+      if (localPath) {
+        try {
+          const buffer = await fs.readFile(localPath);
+          const ext = path.extname(localPath).toLowerCase().replace('.', '');
+          const declaredMime =
+            ext === 'png'
+              ? 'image/png'
+              : ext === 'webp'
+              ? 'image/webp'
+              : ext === 'gif'
+              ? 'image/gif'
+              : ext === 'mp3'
+              ? 'audio/mpeg'
+              : ext === 'm4a'
+              ? 'audio/mp4'
+              : 'image/jpeg';
+          return verifyPackagedAssetBuffer(buffer, declaredMime, expectedKind);
+        } catch {
           return null;
         }
       }
+      return null;
     }
 
-    // 3. Remote URL (http / https)
-    if (assetUrl.startsWith('http://') || assetUrl.startsWith('https://')) {
+    // 3. Remote URL (http / https) with anti-SSRF, DNS-rebinding, redirect, MIME & magic-byte hardening
+    if (isSafeRemoteAssetUrl(assetUrl)) {
+      const parsed = new URL(assetUrl);
+      const hostname = parsed.hostname.replace(/^\[|\]$/g, '');
+
+      // Resolve DNS records and reject private/loopback/link-local targets
+      try {
+        const resolved = await dns.lookup(hostname, { all: true });
+        if (
+          resolved.length === 0 ||
+          resolved.some((r) => !isSafeRemoteAssetUrl(`https://${r.address.includes(':') ? `[${r.address}]` : r.address}`))
+        ) {
+          return null;
+        }
+      } catch {
+        return null;
+      }
+
       const res = await fetch(assetUrl, {
         headers: { 'User-Agent': 'DearYou-OfflineAssetPackager/1.0' },
+        redirect: 'manual',
         signal: AbortSignal.timeout(8000),
       });
-      if (!res.ok) return null;
+
+      // Refuse HTTP 3xx redirects to prevent SSRF redirect bypasses
+      if (!res.ok || (res.status >= 300 && res.status < 400)) {
+        return null;
+      }
+
+      const contentType = (res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+      if (!SAFE_REMOTE_ASSET_MIME_TYPES.has(contentType)) {
+        return null;
+      }
+
+      const declaredLength = Number(res.headers.get('content-length') || 0);
+      if (declaredLength > MAX_REMOTE_ASSET_BYTES) {
+        return null;
+      }
+
       const arrayBuffer = await res.arrayBuffer();
-      const contentType = res.headers.get('content-type') || 'application/octet-stream';
-      return {
-        buffer: Buffer.from(arrayBuffer),
-        contentType,
-      };
+      if (arrayBuffer.byteLength > MAX_REMOTE_ASSET_BYTES) {
+        return null;
+      }
+
+      return verifyPackagedAssetBuffer(Buffer.from(arrayBuffer), contentType, expectedKind);
     }
 
     return null;
@@ -77,29 +180,37 @@ async function fetchAssetBuffer(
   }
 }
 
-function getExtFromContentTypeOrUrl(contentType?: string, url?: string): string {
-  if (contentType?.includes('png')) return 'png';
-  if (contentType?.includes('webp')) return 'webp';
-  if (contentType?.includes('gif')) return 'gif';
-  if (contentType?.includes('svg')) return 'svg';
-  if (contentType?.includes('jpeg') || contentType?.includes('jpg')) return 'jpg';
-  if (contentType?.includes('audio/mpeg') || contentType?.includes('mp3')) return 'mp3';
-  if (contentType?.includes('audio/wav')) return 'wav';
-  if (url) {
-    const clean = url.split('?')[0].split('#')[0];
-    const match = clean.match(/\.([a-zA-Z0-9]{3,4})$/);
-    if (match) return match[1].toLowerCase();
-  }
-  return 'jpg';
-}
-
 export async function GET(
   request: NextRequest,
   { params }: { params: { slug: string } }
 ) {
-  try {
-    const { slug } = params;
+  const slugCheck = validateSlugParam(params.slug);
+  if (!slugCheck.valid) {
+    return NextResponse.json({ error: 'Invalid gift slug format.' }, { status: 400 });
+  }
+  const slug = slugCheck.normalized;
 
+  const clientIp = getClientIp(request);
+  const dlRate = await consumeDistributedRateLimit(`dl:${clientIp}:${slug}`, 25, 60 * 1000);
+  if (!dlRate.allowed) {
+    return NextResponse.json(
+      { error: `Too many download attempts. Please wait ${dlRate.retryAfterSeconds || 60} seconds.` },
+      { status: 429, headers: { 'Retry-After': String(dlRate.retryAfterSeconds || 60) } }
+    );
+  }
+
+  const slot = await withConcurrencySlot('zip-export', 8, async () => {
+    return handleGiftDownload(request, slug, clientIp);
+  });
+  return slot.ok ? slot.result : slot.response;
+}
+
+async function handleGiftDownload(
+  request: NextRequest,
+  slug: string,
+  clientIp: string
+): Promise<NextResponse> {
+  try {
     // 1. Fetch gift from Supabase database first, fallback to mock data
     let gift: Gift | null = null;
     try {
@@ -111,7 +222,7 @@ export async function GET(
         .maybeSingle();
 
       if (data && !error) {
-        gift = data as Gift;
+        gift = unpackDatabaseGift(data);
       }
     } catch (dbErr) {
       console.warn('Database query note in download route:', dbErr);
@@ -144,9 +255,8 @@ export async function GET(
       );
     }
 
-    // 3. Check Creator Status
-    const owner = MOCK_USERS.find((u) => u.id === gift!.owner_id);
-    if (owner && owner.account_status === 'suspended') {
+    // 3. Check Creator Status (against Supabase admin_users and MOCK_USERS)
+    if (await isCreatorSuspended(gift.owner_id)) {
       return NextResponse.json(
         {
           error: 'This gift is currently unavailable.',
@@ -183,7 +293,12 @@ export async function GET(
     let hasAccess = false;
     let isPasswordRevoked = false;
     if (token) {
-      const authCheck = await verifyRecipientToken(token, gift.id, gift.password_version || 1);
+      const authCheck = await verifyRecipientToken(
+        token,
+        gift.id,
+        gift.password_version || 1,
+        slug
+      );
       hasAccess = authCheck.valid;
       isPasswordRevoked = !!authCheck.passwordRevoked;
     }
@@ -214,10 +329,9 @@ export async function GET(
 
     // A. Package Cover Photograph
     if (gift.cover_image) {
-      const coverAsset = await fetchAssetBuffer(gift.cover_image, baseOrigin);
+      const coverAsset = await fetchAssetBuffer(gift.cover_image, baseOrigin, 'image');
       if (coverAsset) {
-        const ext = getExtFromContentTypeOrUrl(coverAsset.contentType, gift.cover_image);
-        const fileName = `cover.${ext}`;
+        const fileName = `cover.${coverAsset.ext}`;
         zip.file(`assets/images/${fileName}`, coverAsset.buffer);
         packagedGift.cover_image = `./assets/images/${fileName}`;
       }
@@ -228,10 +342,9 @@ export async function GET(
       for (let i = 0; i < gift.memories.length; i++) {
         const memory = gift.memories[i];
         if (memory?.image_path) {
-          const photoAsset = await fetchAssetBuffer(memory.image_path, baseOrigin);
+          const photoAsset = await fetchAssetBuffer(memory.image_path, baseOrigin, 'image');
           if (photoAsset) {
-            const ext = getExtFromContentTypeOrUrl(photoAsset.contentType, memory.image_path);
-            const fileName = `photo-${i + 1}.${ext}`;
+            const fileName = `photo-${i + 1}.${photoAsset.ext}`;
             zip.file(`assets/images/${fileName}`, photoAsset.buffer);
             if (packagedGift.memories && packagedGift.memories[i]) {
               packagedGift.memories[i].image_path = `./assets/images/${fileName}`;
@@ -255,40 +368,20 @@ export async function GET(
       let audioBuffer: Buffer | null = null;
       let audioExt = 'mp3';
 
-      // 1. Uploaded Custom Audio: Fetch from Supabase Storage or local fallback directory
-      if (gift.music_source === 'upload' && gift.custom_audio_storage_path) {
+      // 1. Uploaded Custom Audio: Fetch from Supabase Private Storage or Isolated Server Storage
+      if (gift.music_source === 'upload' && gift.custom_audio_storage_path && isSafeCustomStoragePath(gift.custom_audio_storage_path)) {
         if (gift.custom_audio_storage_path.endsWith('.m4a')) audioExt = 'm4a';
-
-        try {
-          const supabaseAdmin = createAdminClient();
-          const { data: blob } = await supabaseAdmin.storage
-            .from('gifts')
-            .download(gift.custom_audio_storage_path);
-          if (blob) {
-            audioBuffer = Buffer.from(await blob.arrayBuffer());
-          }
-        } catch (storageDlErr) {
-          console.warn('Storage download note during ZIP packaging:', storageDlErr);
-        }
-
-        if (!audioBuffer) {
-          const relPath = gift.custom_audio_storage_path.replace('gift-audio/', '');
-          const localUpload = path.join(process.cwd(), 'public', 'uploads', 'audio', relPath);
-          if (fsSync.existsSync(localUpload)) {
-            audioBuffer = fsSync.readFileSync(localUpload);
-          }
-        }
+        audioBuffer = await loadCustomAudioBuffer(gift.custom_audio_storage_path);
       }
 
       // 2. Library Track or URL fallback
       if (!audioBuffer) {
         const track = getMusicTrackById(gift.library_track_id) || DEFAULT_LIBRARY_TRACK;
         const targetUrl = track?.audio_url || gift.music_url || '/audio/gentle-moments.mp3';
-        const audioAsset = await fetchAssetBuffer(targetUrl, baseOrigin);
+        const audioAsset = await fetchAssetBuffer(targetUrl, baseOrigin, 'audio');
         if (audioAsset) {
           audioBuffer = audioAsset.buffer;
-          const ext = getExtFromContentTypeOrUrl(audioAsset.contentType, targetUrl);
-          audioExt = ext === 'm4a' ? 'm4a' : 'mp3';
+          audioExt = audioAsset.ext === 'm4a' ? 'm4a' : 'mp3';
         }
       }
 
@@ -407,19 +500,22 @@ Crafted with love on Dear You.
           format: 'zip',
           photos_bundled: gift.memories?.length || 0,
         },
-        ip_address: request.headers.get('x-forwarded-for') || '127.0.0.1',
+        ip_address: clientIp,
       });
     } catch (dbErr) {
       console.warn('Download tracking notice:', dbErr);
     }
 
-    // 8. Stream ZIP download to recipient
+    // 8. Stream ZIP download to recipient with sanitized filename & nosniff headers
+    const safeSlug = (gift.slug || 'keepsake').replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 64);
     return new NextResponse(zipUint8Array as any, {
       status: 200,
       headers: {
         'Content-Type': 'application/zip',
-        'Content-Disposition': `attachment; filename="dear-you-${gift.slug}-keepsake.zip"`,
+        'Content-Disposition': `attachment; filename="dear-you-${safeSlug}-keepsake.zip"`,
         'Cache-Control': 'no-store, must-revalidate',
+        'X-Content-Type-Options': 'nosniff',
+        'Cross-Origin-Resource-Policy': 'same-origin',
         'Content-Length': zipUint8Array.byteLength.toString(),
       },
     });

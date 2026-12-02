@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createAdminClient } from '@/lib/supabase/admin';
-import { checkRateLimit } from '@/lib/security/rate-limiter';
+import { consumeRateLimit, getClientIp } from '@/lib/security/rate-limiter';
 import { getAuthCallbackUrl } from '@/lib/config/app-url';
 import { isDisposableEmail } from '@/lib/security/disposable-email';
 
@@ -23,17 +23,20 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // Rate limiting: 3 resend requests per 5 minutes
-    const ip = request.headers.get('x-forwarded-for') || '127.0.0.1';
+    // Rate limiting: 3 resend requests per 5 minutes (consumed per call)
+    const ip = getClientIp(request);
     const rateLimitKey = `resend:${ip}:${email}`;
-    const rateCheck = checkRateLimit(rateLimitKey, 3, 5 * 60 * 1000);
+    const emailLimitKey = `resend:email:${email}`;
+    const ipRate = consumeRateLimit(rateLimitKey, 3, 5 * 60 * 1000);
+    const emailRate = consumeRateLimit(emailLimitKey, 3, 5 * 60 * 1000);
 
-    if (!rateCheck.allowed) {
+    if (!ipRate.allowed || !emailRate.allowed) {
+      const waitSeconds = Math.max(ipRate.retryAfterSeconds || 0, emailRate.retryAfterSeconds || 0, 60);
       return NextResponse.json(
         {
-          error: `Too many resend attempts. Please wait ${rateCheck.retryAfterSeconds} seconds before requesting another email.`,
+          error: `Too many resend attempts. Please wait ${waitSeconds} seconds before requesting another email.`,
         },
-        { status: 429 }
+        { status: 429, headers: { 'Retry-After': String(waitSeconds) } }
       );
     }
 

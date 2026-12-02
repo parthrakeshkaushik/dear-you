@@ -1,13 +1,20 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createAdminClient } from '@/lib/supabase/admin';
+import { getAuthenticatedDeveloper } from '@/lib/auth/roles';
 
 /**
- * Background auto-confirm helper.
- * If an existing account had email_confirm: false from prior OTP testing,
- * this endpoint immediately marks them confirmed so they can log in seamlessly
- * without encountering "Email not confirmed" errors or OTP blocks.
+ * Developer-only auto-confirm administrative helper.
+ * Deny-by-default: Strictly restricted to authenticated platform developers.
  */
 export async function POST(request: NextRequest) {
+  const authCheck = await getAuthenticatedDeveloper(request);
+  if (!authCheck.isDeveloper) {
+    return NextResponse.json(
+      { error: 'Forbidden: Platform Developer authorization required.' },
+      { status: 403 }
+    );
+  }
+
   try {
     const body = await request.json();
     const { email } = body;

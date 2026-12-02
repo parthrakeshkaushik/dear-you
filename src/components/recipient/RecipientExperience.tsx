@@ -32,11 +32,13 @@ interface RecipientExperienceProps {
 }
 
 export function RecipientExperience({
-  gift,
+  gift: initialGift,
   initialUnlocked = false,
   isPreview = false,
   onVerifyPassword,
 }: RecipientExperienceProps) {
+  const [unlockedGiftData, setUnlockedGiftData] = useState<Gift | null>(null);
+  const gift = unlockedGiftData || initialGift;
   const [isUnlocked, setIsUnlocked] = useState(isPreview ? true : initialUnlocked);
   const [revocationNotice, setRevocationNotice] = useState<string | null>(null);
   const [hasStartedExperience, setHasStartedExperience] = useState(false);
@@ -336,12 +338,21 @@ export function RecipientExperience({
         return { success: false, error: data.error || 'Incorrect password' };
       }
 
+      // Immediately fetch full unlocked gift content using the newly set HttpOnly session cookie
+      try {
+        const contentRes = await fetch(`/api/gifts/${gift.slug}/content`);
+        if (contentRes.ok) {
+          const contentData = await contentRes.json();
+          if (contentData.gift) {
+            setUnlockedGiftData(contentData.gift);
+          }
+        }
+      } catch {
+        // Non-blocking fallback
+      }
+
       return { success: true };
     } catch {
-      // Fallback in offline / sandbox preview
-      if (password === 'special' || password === 'love' || password === 'birthday') {
-        return { success: true };
-      }
       return { success: false, error: 'Could not connect to verification server' };
     }
   };

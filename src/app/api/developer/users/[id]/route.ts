@@ -1,6 +1,18 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getAuthenticatedDeveloper, logDeveloperAction } from '@/lib/auth/roles';
+import { z } from 'zod';
+import {
+  getAuthenticatedDeveloper,
+  logDeveloperAction,
+  findDisallowedPrivilegedFields,
+} from '@/lib/auth/roles';
+
+const userStatusSchema = z.object({
+  account_status: z.enum(['active', 'suspended']),
+  suspension_reason: z.string().trim().max(500).optional(),
+  confirm: z.boolean().optional(),
+});
 import { createAdminClient } from '@/lib/supabase/admin';
+import { isValidUuid } from '@/lib/security/path-and-url';
 
 interface RouteContext {
   params: {
@@ -18,8 +30,8 @@ export async function GET(request: NextRequest, { params }: RouteContext) {
   }
 
   const userId = params.id;
-  if (!userId) {
-    return NextResponse.json({ error: 'User ID is required' }, { status: 400 });
+  if (!userId || !isValidUuid(userId)) {
+    return NextResponse.json({ error: 'Valid User ID is required' }, { status: 400 });
   }
 
   try {
@@ -120,12 +132,49 @@ export async function PATCH(request: NextRequest, { params }: RouteContext) {
   }
 
   const userId = params.id;
-  const body = await request.json();
-  const { account_status, suspension_reason } = body;
+  if (!userId || !isValidUuid(userId)) {
+    return NextResponse.json({ error: 'Valid User ID is required' }, { status: 400 });
+  }
 
-  if (account_status !== 'active' && account_status !== 'suspended') {
+  const body = await request.json().catch(() => ({}));
+  const disallowed = findDisallowedPrivilegedFields(body, [
+    'role',
+    'email',
+    'id',
+    'userId',
+    'app_metadata',
+    'user_metadata',
+    'email_verified',
+    'phone_verified',
+    'permissions',
+  ]);
+  if (disallowed.length > 0) {
     return NextResponse.json(
-      { error: 'Invalid account status. Must be active or suspended.' },
+      { error: 'Forbidden: Role assignments and identity fields cannot be modified via user moderation.' },
+      { status: 403 }
+    );
+  }
+
+  const parsed = userStatusSchema.safeParse(body);
+  if (!parsed.success) {
+    return NextResponse.json(
+      { error: 'Invalid account status payload. Must be active or suspended.' },
+      { status: 400 }
+    );
+  }
+
+  const { account_status, suspension_reason, confirm } = parsed.data;
+
+  if (account_status === 'suspended' && authCheck.userId === userId) {
+    return NextResponse.json(
+      { error: 'Administrators cannot suspend their own active developer account.' },
+      { status: 400 }
+    );
+  }
+
+  if (account_status === 'suspended' && confirm !== true) {
+    return NextResponse.json(
+      { error: 'Explicit confirmation (confirm: true) is required to suspend a user account.' },
       { status: 400 }
     );
   }
@@ -145,6 +194,14 @@ export async function PATCH(request: NextRequest, { params }: RouteContext) {
       .eq('id', userId)
       .select()
       .maybeSingle();
+
+    if (error) {
+      console.error('[DEV_USER_DETAIL_API] Error updating user:', error.message);
+    }
+
+    if (!updated) {
+      return NextResponse.json({ error: 'User record not found.' }, { status: 404 });
+    }
 
     // Record audit log
     await logDeveloperAction({

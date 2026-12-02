@@ -1,11 +1,19 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { checkRateLimit, recordFailedAttempt, resetRateLimit } from '@/lib/security/rate-limiter';
+import {
+  checkRateLimit,
+  recordFailedAttempt,
+  resetRateLimit,
+  getClientIp,
+} from '@/lib/security/rate-limiter';
+import { readBoundedJsonBody } from '@/lib/security/request-guards';
+import { validateSlugParam, verifyGiftPasswordSchema } from '@/lib/security/query-validation';
 import { verifyPassword } from '@/lib/auth/password';
 import { createRecipientToken, getRecipientCookieName } from '@/lib/auth/recipient-session';
 import { checkGiftExpiry } from '@/lib/expiry';
 import { MOCK_GIFTS } from '@/lib/mock-data';
 import { createAdminClient } from '@/lib/supabase/admin';
-import { unpackDatabaseGift } from '@/app/api/gifts/route';
+import { unpackDatabaseGift } from '@/lib/gifts/access-control';
+import { isCreatorSuspended } from '@/lib/gifts/creator-status';
 
 const FRIENDLY_PASSWORD_MESSAGES = [
   "That was a good try! But I think there's another little secret to discover. Try again!",
@@ -25,11 +33,24 @@ export async function POST(
   { params }: { params: { slug: string } }
 ) {
   try {
-    const { slug } = params;
-    const body = await request.json();
-    const { password } = body;
+    const slugCheck = validateSlugParam(params.slug);
+    if (!slugCheck.valid) {
+      return NextResponse.json({ error: 'Invalid gift slug.' }, { status: 400 });
+    }
+    const slug = slugCheck.normalized;
 
-    const cleanPassword = (password || '').trim();
+    const parsedBody = await readBoundedJsonBody(request, 16 * 1024);
+    if (!parsedBody.ok) return parsedBody.response;
+
+    const validated = verifyGiftPasswordSchema.safeParse(parsedBody.data);
+    if (!validated.success) {
+      return NextResponse.json(
+        { error: 'Please enter the access password to open this gift.' },
+        { status: 400 }
+      );
+    }
+
+    const cleanPassword = validated.data.password.trim();
 
     // Do not count empty submissions as password attempts
     if (!cleanPassword) {
@@ -39,8 +60,8 @@ export async function POST(
       );
     }
 
-    // Rate Limiting by IP and card slug: at least 10 attempts before 15-minute cooldown
-    const ip = request.headers.get('x-forwarded-for') || '127.0.0.1';
+    // Trusted proxy rate limiting by IP and card slug: at least 10 attempts before 15-minute cooldown
+    const ip = getClientIp(request);
     const rateLimitKey = `${ip}:${slug}`;
     const rateCheck = checkRateLimit(rateLimitKey, 10, 15 * 60 * 1000);
 
@@ -88,7 +109,8 @@ export async function POST(
     if (
       gift.moderation_status === 'paused' ||
       gift.moderation_status === 'unpublished' ||
-      gift.status !== 'published'
+      gift.status !== 'published' ||
+      (await isCreatorSuspended(gift.owner_id))
     ) {
       return NextResponse.json(
         {

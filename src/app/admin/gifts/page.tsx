@@ -25,7 +25,6 @@ import {
   ShieldAlert,
   FileText,
 } from 'lucide-react';
-import { MOCK_GIFTS } from '@/lib/mock-data';
 import { THEME_PRESETS } from '@/config/themes';
 import { formatDate, formatDateTimeZone } from '@/lib/utils';
 import { Gift as GiftType } from '@/types/gift';
@@ -156,7 +155,10 @@ export default function AdminGiftsManagementPage() {
     setDuplicateGift(gift);
     setDuplicateTitle(`${gift.title} (Copy)`);
     setDuplicateRecipient(gift.recipient_name);
-    setDuplicateSlug(`${gift.slug}-copy-${Math.floor(100 + Math.random() * 900)}`);
+    const suffixBytes = new Uint32Array(1);
+    window.crypto.getRandomValues(suffixBytes);
+    const randomSuffix = 1000 + (suffixBytes[0] % 9000);
+    setDuplicateSlug(`${gift.slug}-copy-${randomSuffix}`);
     setDuplicateExpiryEnabled(false);
     setDuplicateExpiresAt('');
   };
@@ -313,7 +315,7 @@ export default function AdminGiftsManagementPage() {
       const res = await fetch('/api/gifts', {
         method: 'DELETE',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id }),
+        body: JSON.stringify({ id, confirm: true }),
       });
       if (res.ok) {
         setGifts((prev) => prev.filter((g) => g.id !== id));

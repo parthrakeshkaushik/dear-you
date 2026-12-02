@@ -19,11 +19,10 @@ import {
   Sliders,
   Sparkles,
 } from 'lucide-react';
-import { AUTHORIZED_DEVELOPER_EMAILS } from '@/lib/auth/roles';
 import { DEFAULT_CONTENT_LIMITS, PlatformContentLimits } from '@/lib/config/content-limits';
 
 export default function DeveloperSettingsPage() {
-  const [developers, setDevelopers] = useState<string[]>([...AUTHORIZED_DEVELOPER_EMAILS]);
+  const [developers, setDevelopers] = useState<string[]>([]);
   const [newDevEmail, setNewDevEmail] = useState('');
   const [termsVersion, setTermsVersion] = useState('v1.0');
   const [privacyVersion, setPrivacyVersion] = useState('v1.0');
@@ -34,13 +33,17 @@ export default function DeveloperSettingsPage() {
   const [isLimitsSaving, setIsLimitsSaving] = useState(false);
   const [limitsSaveNotice, setLimitsSaveNotice] = useState<string | null>(null);
 
-  // Load active limits on mount
+  // Load active limits and server-authorized developer accounts on mount
   useEffect(() => {
     fetch('/api/developer/settings')
-      .then((res) => res.json())
+      .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
+        if (!data) return;
         if (data.limits) {
           setContentLimits(data.limits);
+        }
+        if (Array.isArray(data.authorizedDevelopers)) {
+          setDevelopers(data.authorizedDevelopers);
         }
       })
       .catch((err) => console.warn('Could not load developer content limits:', err));

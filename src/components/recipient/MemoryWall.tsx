@@ -6,6 +6,7 @@ import { ZoomIn } from 'lucide-react';
 import { MemoryItem, FrameStyle, FrameSize, MemoryWallConfig } from '@/types/gift';
 import { formatDate } from '@/lib/utils';
 import { PhotoViewerModal } from './PhotoViewerModal';
+import { sanitizeAssetUrl } from '@/lib/security/html-escape.mjs';
 
 interface MemoryWallProps {
   memories?: MemoryItem[];
@@ -239,7 +240,7 @@ export function MemoryWall({ memories = [], wallConfig }: MemoryWallProps) {
                 {/* Photo Element */}
                 <div className={`relative aspect-[4/3] w-full bg-black/15 ${styling.photoWrapper}`}>
                   <img
-                    src={photo.image_path}
+                    src={sanitizeAssetUrl(photo.image_path) || undefined}
                     alt={photo.caption || 'Memory photograph'}
                     className="w-full h-full object-cover transition-transform duration-500 group-hover:scale-103"
                     loading="lazy"

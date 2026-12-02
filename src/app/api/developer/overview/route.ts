@@ -84,6 +84,7 @@ export async function GET(request: NextRequest) {
       const owner = g.owner_id ? usersMap.get(g.owner_id) : undefined;
       return {
         ...g,
+        password_hash: undefined,
         owner_name: owner?.display_name || (g.owner_id ? 'Creator' : 'Anonymous Creator'),
         owner_email: owner?.email || (g.owner_id ? 'creator@dearyou.com' : ''),
       };

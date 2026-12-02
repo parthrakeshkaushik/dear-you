@@ -5,6 +5,7 @@ import { motion } from 'framer-motion';
 import { Clock, Calendar, Sparkles } from 'lucide-react';
 import { TimelineEntry } from '@/types/gift';
 import { formatDate } from '@/lib/utils';
+import { sanitizeAssetUrl } from '@/lib/security/html-escape.mjs';
 
 interface TimelineSectionProps {
   entries?: TimelineEntry[];
@@ -66,10 +67,10 @@ export function TimelineSection({ entries = [] }: TimelineSectionProps) {
                   {entry.description}
                 </p>
 
-                {entry.image_path && (
+                {sanitizeAssetUrl(entry.image_path) && (
                   <div className="mt-4 rounded-xl overflow-hidden max-h-56 bg-black/10">
                     <img
-                      src={entry.image_path}
+                      src={sanitizeAssetUrl(entry.image_path)}
                       alt={entry.title}
                       className="w-full h-full object-cover"
                       loading="lazy"

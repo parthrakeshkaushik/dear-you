@@ -135,6 +135,13 @@ export default function DeveloperGiftsPage() {
 
   const handleDelete = async (gift: GiftType) => {
     const isDeleted = gift.moderation_status === 'deleted';
+    if (!isDeleted && typeof window !== 'undefined') {
+      const ok = window.confirm(
+        `Are you sure you want to delete "${gift.title}"? This will immediately block recipient access.`
+      );
+      if (!ok) return;
+    }
+
     const nextStatus: ModerationStatus = isDeleted ? 'active' : 'deleted';
     const updated = {
       ...gift,
@@ -148,7 +155,10 @@ export default function DeveloperGiftsPage() {
       await fetch(`/api/developer/gifts/${gift.id || gift.slug}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: isDeleted ? 'restore' : 'delete' }),
+        body: JSON.stringify({
+          action: isDeleted ? 'restore' : 'delete',
+          confirm: !isDeleted ? true : undefined,
+        }),
       });
     } catch {}
 

@@ -1,12 +1,18 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { createServerClient } from '@supabase/ssr';
 import { MOCK_GIFTS } from '@/lib/mock-data';
 import { hashPassword } from '@/lib/auth/password';
 import { createAdminClient } from '@/lib/supabase/admin';
+import { resolveAuthenticatedUserFromRequest, findDisallowedPrivilegedFields } from '@/lib/auth/roles';
 import {
-  verifySessionExpiryToken,
-  SESSION_COOKIE_NAME,
-} from '@/lib/auth/persistent-session';
+  unpackDatabaseGift,
+  requireGiftOwnership,
+  verifyAudioStoragePathOwnership,
+} from '@/lib/gifts/access-control';
+import { isValidUuid, isSafeCustomStoragePath } from '@/lib/security/path-and-url';
+import { sanitizeAssetUrl } from '@/lib/security/html-escape.mjs';
+import { validateImageDataUriServer } from '@/lib/security/file-security.mjs';
+import { validateSlugParam } from '@/lib/security/query-validation';
+import { readBoundedJsonBody, MAX_GIFT_SAVE_JSON_BYTES } from '@/lib/security/request-guards';
 import {
   getPlatformContentLimits,
   countWords,
@@ -16,6 +22,8 @@ import {
 import { validateSlugFormat, normalizeSlug } from '@/lib/gifts/slug-rules';
 import { Gift, MusicSource } from '@/types/gift';
 import { getMusicTrackById, DEFAULT_LIBRARY_TRACK } from '@/config/music-library';
+
+export { unpackDatabaseGift, isValidUuid };
 
 const DEMO_CARD_ID = 'f47ac10b-58cc-4372-a567-0e02b2c3d479';
 
@@ -146,102 +154,6 @@ function validateGiftContentLimits(
 }
 
 /**
- * Validates whether a string is a standard RFC4122 UUID
- */
-export function isValidUuid(val?: string | null): boolean {
-  if (!val || typeof val !== 'string') return false;
-  return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(val.trim());
-}
-
-/**
- * Unpacks and parses raw database rows into fully typed Gift objects.
- * Accurately extracts JSONB theme_config, per-gift background music properties,
- * sections, and interactive keepsake modules.
- */
-export function unpackDatabaseGift(row: any): Gift {
-  if (!row) return row;
-  const themeConfig = (row.theme_config && typeof row.theme_config === 'object') ? row.theme_config : {};
-  const musicConfig = (themeConfig.music && typeof themeConfig.music === 'object') ? themeConfig.music : {};
-
-  return {
-    ...row,
-    music_enabled: typeof musicConfig.enabled === 'boolean'
-      ? musicConfig.enabled
-      : Boolean(row.music_url),
-    music_source: (musicConfig.source as MusicSource) || (row.music_url ? 'library' : 'none'),
-    library_track_id: musicConfig.library_track_id,
-    custom_audio_storage_path: musicConfig.custom_audio_storage_path,
-    custom_audio_filename: musicConfig.custom_audio_filename,
-    audio_duration: musicConfig.duration,
-    playback_start_time: musicConfig.start_time ?? 0,
-    playback_end_time: musicConfig.end_time,
-    loop_enabled: musicConfig.loop ?? true,
-    music_url: row.music_url || musicConfig.url,
-    music_title: row.music_title || musicConfig.title,
-    sections: themeConfig.sections || row.sections || [],
-    memories: themeConfig.memories || row.memories || [],
-    timeline_entries: themeConfig.timeline_entries || row.timeline_entries || [],
-    quiz_questions: themeConfig.quiz_questions || row.quiz_questions || [],
-    secret_messages: themeConfig.secret_messages || row.secret_messages || [],
-    letters: themeConfig.letters || row.letters || [],
-    wishes: themeConfig.wishes || row.wishes || [],
-    password_page_config: row.password_page_config || themeConfig.password_page,
-    expiry_page_config: row.expiry_page_config || themeConfig.expiry_page,
-  };
-}
-
-/**
- * Extracts authenticated user ID from request session cookies, Supabase SSR cookies, or headers.
- */
-async function getAuthenticatedUserId(request: NextRequest): Promise<string | null> {
-  // 1. Check custom persistent session cookie
-  const sessionCookie = request.cookies.get(SESSION_COOKIE_NAME)?.value;
-  if (sessionCookie) {
-    try {
-      const sessionCheck = await verifySessionExpiryToken(sessionCookie);
-      if (sessionCheck.valid && sessionCheck.userId) {
-        return sessionCheck.userId;
-      }
-    } catch {}
-  }
-
-  // 2. Check Supabase SSR session cookies via createServerClient
-  try {
-    const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || 'https://placeholder.supabase.co';
-    const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || 'placeholder-anon-key';
-
-    const supabase = createServerClient(supabaseUrl, supabaseAnonKey, {
-      cookies: {
-        getAll() {
-          return request.cookies.getAll();
-        },
-      },
-    });
-
-    const {
-      data: { user },
-    } = await supabase.auth.getUser();
-
-    if (user?.id) return user.id;
-  } catch {}
-
-  // 3. Check Supabase auth cookie / header
-  try {
-    const supabaseAdmin = createAdminClient();
-    const authHeader = request.headers.get('authorization');
-    if (authHeader?.startsWith('Bearer ')) {
-      const token = authHeader.replace('Bearer ', '').trim();
-      const {
-        data: { user },
-      } = await supabaseAdmin.auth.getUser(token);
-      if (user?.id) return user.id;
-    }
-  } catch {}
-
-  return null;
-}
-
-/**
  * GET /api/gifts
  * Returns ONLY cards genuinely created and owned by the authenticated user.
  * Strictly excludes the public demonstration card and other users' cards.
@@ -249,7 +161,15 @@ async function getAuthenticatedUserId(request: NextRequest): Promise<string | nu
  */
 export async function GET(request: NextRequest) {
   try {
-    const userId = await getAuthenticatedUserId(request);
+    const authUser = await resolveAuthenticatedUserFromRequest(request);
+    if (authUser.suspended) {
+      return NextResponse.json(
+        { error: 'Account suspended. Contact platform support.' },
+        { status: 403 }
+      );
+    }
+
+    const userId = authUser.authenticated ? authUser.userId || null : null;
 
     if (!userId) {
       return NextResponse.json(
@@ -260,6 +180,25 @@ export async function GET(request: NextRequest) {
 
     const searchId = request.nextUrl.searchParams.get('id');
     const searchSlug = request.nextUrl.searchParams.get('slug');
+
+    if (searchId && !isValidUuid(searchId)) {
+      return NextResponse.json(
+        { error: 'Invalid gift ID filter format.' },
+        { status: 400 }
+      );
+    }
+
+    let validatedSearchSlug: string | null = null;
+    if (searchSlug) {
+      const slugCheck = validateSlugParam(searchSlug);
+      if (!slugCheck.valid) {
+        return NextResponse.json(
+          { error: 'Invalid gift slug filter format.' },
+          { status: 400 }
+        );
+      }
+      validatedSearchSlug = slugCheck.normalized;
+    }
 
     const supabaseAdmin = createAdminClient();
     const userCards: Gift[] = [];
@@ -274,8 +213,8 @@ export async function GET(request: NextRequest) {
 
       if (searchId) {
         query = query.eq('id', searchId);
-      } else if (searchSlug) {
-        query = query.eq('slug', searchSlug);
+      } else if (validatedSearchSlug) {
+        query = query.eq('slug', validatedSearchSlug);
       } else {
         query = query.order('created_at', { ascending: false });
       }
@@ -310,7 +249,7 @@ export async function GET(request: NextRequest) {
         g.is_demo !== true &&
         g.moderation_status !== 'deleted' &&
         (!searchId || g.id === searchId) &&
-        (!searchSlug || g.slug === searchSlug)
+        (!validatedSearchSlug || g.slug === validatedSearchSlug)
     );
 
     // Merge and deduplicate by card ID
@@ -321,13 +260,15 @@ export async function GET(request: NextRequest) {
     }
 
     // Strict rule: Demonstration card and sample cards are NEVER returned to user accounts!
-    const strictlyFilteredCards = userCards.filter(
-      (card) =>
-        card.id !== DEMO_CARD_ID &&
-        card.slug !== 'demo' &&
-        card.slug !== 'demo-gift' &&
-        card.is_demo !== true
-    );
+    const strictlyFilteredCards = userCards
+      .filter(
+        (card) =>
+          card.id !== DEMO_CARD_ID &&
+          card.slug !== 'demo' &&
+          card.slug !== 'demo-gift' &&
+          card.is_demo !== true
+      )
+      .map((card) => ({ ...card, password_hash: undefined }));
 
     if (searchId || searchSlug) {
       if (strictlyFilteredCards.length === 0) {
@@ -348,15 +289,58 @@ export async function GET(request: NextRequest) {
 
 /**
  * POST /api/gifts
- * Creates a new draft or updates an existing draft/card.
- * If draft_id is provided, updates the existing record without duplicating.
+ * Creates a new draft or updates an existing draft/card owned by the authenticated creator.
+ * Deny-by-default: unauthenticated, suspended, or cross-user update attempts are rejected.
  */
 export async function POST(request: NextRequest) {
   try {
-    const rawUserId = await getAuthenticatedUserId(request);
-    const userId = rawUserId || 'anonymous-creator';
+    const authUser = await resolveAuthenticatedUserFromRequest(request);
+    if (authUser.suspended) {
+      return NextResponse.json(
+        { error: 'Account suspended. Cannot create or update gifts.' },
+        { status: 403 }
+      );
+    }
+
+    const rawUserId = authUser.authenticated ? authUser.userId || null : null;
+    if (!rawUserId) {
+      return NextResponse.json(
+        { error: 'Unauthorized: Please sign in to create or update gifts.' },
+        { status: 401 }
+      );
+    }
+
+    const userId = rawUserId;
     const validOwnerId = isValidUuid(rawUserId) ? rawUserId : null;
-    const body = await request.json();
+    const boundedBody = await readBoundedJsonBody(request, MAX_GIFT_SAVE_JSON_BYTES);
+    if (!boundedBody.ok) return boundedBody.response;
+    const body = boundedBody.data;
+
+    // Anti-Mass-Assignment: forbid non-developers from injecting moderation, ownership, demo, or telemetry fields
+    const RESTRICTED_GIFT_FIELDS = [
+      'moderation_status',
+      'moderation_reason',
+      'moderated_by',
+      'moderated_at',
+      'deleted_at',
+      'deleted_by',
+      'deletion_reason',
+      'is_demo',
+      'download_count',
+      'last_downloaded_at',
+      'password_hash',
+      'password_version',
+    ] as const;
+    const injectedGiftFields = findDisallowedPrivilegedFields(body, RESTRICTED_GIFT_FIELDS);
+    if (
+      injectedGiftFields.length > 0 ||
+      (!authUser.isDeveloper && typeof body.owner_id === 'string' && body.owner_id !== userId)
+    ) {
+      return NextResponse.json(
+        { error: 'Forbidden: Protected administrative or ownership fields cannot be modified here.' },
+        { status: 403 }
+      );
+    }
     const {
       draft_id,
       id: existingProvidedId,
@@ -405,29 +389,95 @@ export async function POST(request: NextRequest) {
       status = 'published',
     } = body;
 
+    if (
+      custom_audio_storage_path &&
+      !isSafeCustomStoragePath(custom_audio_storage_path)
+    ) {
+      return NextResponse.json(
+        { error: 'Invalid custom audio storage path.' },
+        { status: 400 }
+      );
+    }
+
     const targetId = draft_id || existingProvidedId;
     const supabaseAdmin = createAdminClient();
 
-    // Check if updating an existing card/draft owned by this user
+    // Check if updating an existing card/draft and strictly verify ownership
     let existingGift: Gift | undefined = undefined;
     if (targetId) {
-      existingGift = Object.values(MOCK_GIFTS).find(
-        (g) => g.id === targetId && (validOwnerId ? g.owner_id === validOwnerId : true)
-      );
-      if (!existingGift && isValidUuid(targetId)) {
+      const memMatch = Object.values(MOCK_GIFTS).find((g) => g.id === targetId);
+      if (memMatch) {
+        const isOwner = Boolean(memMatch.owner_id && memMatch.owner_id === userId);
+        if (!isOwner && !authUser.isDeveloper) {
+          return NextResponse.json(
+            { error: 'Forbidden: You do not own this gift.' },
+            { status: 403 }
+          );
+        }
+        existingGift = memMatch;
+      } else if (isValidUuid(targetId)) {
         try {
           const { data: dbExisting } = await supabaseAdmin
             .from('gifts')
             .select('*')
             .eq('id', targetId)
             .maybeSingle();
-          if (dbExisting && (validOwnerId ? dbExisting.owner_id === validOwnerId : true)) {
+
+          if (dbExisting) {
+            const isOwner = Boolean(dbExisting.owner_id && dbExisting.owner_id === userId);
+            if (!isOwner && !authUser.isDeveloper) {
+              return NextResponse.json(
+                { error: 'Forbidden: You do not own this gift.' },
+                { status: 403 }
+              );
+            }
             existingGift = unpackDatabaseGift(dbExisting);
           }
         } catch (dbLookupErr) {
           console.warn('Lookup existing gift warning:', dbLookupErr);
         }
       }
+    }
+
+    // Object-level ownership validation for attached custom audio storage paths
+    if (custom_audio_storage_path) {
+      const audioOwnership = await verifyAudioStoragePathOwnership(
+        custom_audio_storage_path,
+        userId,
+        authUser.isDeveloper,
+        existingGift?.id
+      );
+      if (!audioOwnership.ok) {
+        return NextResponse.json(
+          { error: audioOwnership.error },
+          { status: audioOwnership.status }
+        );
+      }
+    }
+
+    // Block path traversal, unsafe URL schemes (`javascript:`, `data:image/svg+xml`, `data:text/html`),
+    // and forged/oversized/malicious base64 image payloads via server-side magic-byte & malware checks.
+    const isInvalidAssetRef = (val: unknown) => {
+      if (val === undefined || val === null || val === '') return false;
+      if (typeof val !== 'string') return true;
+      if (!val.startsWith('data:') && (val.includes('..') || val.includes('\\'))) return true;
+      if (!sanitizeAssetUrl(val)) return true;
+      if (val.startsWith('data:')) {
+        return !validateImageDataUriServer(val).valid;
+      }
+      return false;
+    };
+    if (
+      isInvalidAssetRef(body.cover_image) ||
+      (Array.isArray(memories) &&
+        memories.some((m: any) => isInvalidAssetRef(m?.image_url) || isInvalidAssetRef(m?.image_path))) ||
+      (Array.isArray(timeline_entries) &&
+        timeline_entries.some((t: any) => isInvalidAssetRef(t?.image_path)))
+    ) {
+      return NextResponse.json(
+        { error: 'Invalid or unsafe media asset URL.' },
+        { status: 400 }
+      );
     }
 
     // Server-side enforcement of word limits and 15-photo maximum
@@ -542,9 +592,21 @@ export async function POST(request: NextRequest) {
 
     if (resolvedMusicEnabled && resolvedMusicSource !== 'none') {
       if (resolvedMusicSource === 'upload') {
-        finalMusicUrl =
-          music_url ||
-          (resolvedCustomStoragePath ? `/api/gifts/${finalSlug}/audio` : undefined);
+        if (
+          typeof music_url === 'string' &&
+          music_url.startsWith('/api/gifts/') &&
+          !music_url.startsWith(`/api/gifts/${finalSlug}/`) &&
+          !music_url.startsWith(`/api/gifts/${finalId}/`) &&
+          !authUser.isDeveloper
+        ) {
+          return NextResponse.json(
+            { error: 'Forbidden: Cannot reference audio belonging to another gift.' },
+            { status: 403 }
+          );
+        }
+        finalMusicUrl = resolvedCustomStoragePath
+          ? `/api/gifts/${finalSlug}/audio`
+          : music_url;
         finalMusicTitle =
           resolvedCustomFilename || music_title || 'Personal Custom Audio';
       } else {
@@ -566,8 +628,16 @@ export async function POST(request: NextRequest) {
       finalMusicTitle = undefined;
     }
 
+    const preservedOwnerId = existingGift?.owner_id || userId;
+    const preservedDbOwnerId = existingGift
+      ? isValidUuid(existingGift.owner_id)
+        ? existingGift.owner_id
+        : null
+      : validOwnerId;
+
     const finalThemeConfig = {
       ...(theme_config || existingGift?.theme_config || {}),
+      password_version: passwordVersion,
       ...(finalPasswordPageConfig ? { password_page: finalPasswordPageConfig } : {}),
       ...(finalExpiryPageConfig ? { expiry_page: finalExpiryPageConfig } : {}),
       music: {
@@ -595,7 +665,7 @@ export async function POST(request: NextRequest) {
     const savedGift: Gift = {
       ...(existingGift || {}),
       id: finalId,
-      owner_id: userId,
+      owner_id: preservedOwnerId,
       recipient_name: (recipient_name || 'Dear Someone').trim(),
       title: title?.trim() || (recipient_name ? `A Special Surprise for ${recipient_name}` : 'Untitled Card'),
       slug: finalSlug,
@@ -661,7 +731,7 @@ export async function POST(request: NextRequest) {
     try {
       const payload: Record<string, any> = {
         id: finalId,
-        owner_id: validOwnerId,
+        owner_id: preservedDbOwnerId,
         recipient_name: savedGift.recipient_name,
         title: savedGift.title,
         slug: savedGift.slug,
@@ -713,8 +783,8 @@ export async function POST(request: NextRequest) {
           .update(payload)
           .eq('id', finalId);
 
-        if (validOwnerId) {
-          updateQuery = updateQuery.eq('owner_id', validOwnerId);
+        if (!authUser.isDeveloper) {
+          updateQuery = updateQuery.eq('owner_id', preservedDbOwnerId || userId);
         }
 
         const { error: updateError } = await updateQuery;
@@ -752,7 +822,7 @@ export async function POST(request: NextRequest) {
 
     return NextResponse.json({
       success: true,
-      gift: savedGift,
+      gift: { ...savedGift, password_hash: undefined },
       draft_id: finalId,
       url: `/g/${finalSlug}`,
     });
@@ -764,18 +834,18 @@ export async function POST(request: NextRequest) {
 
 /**
  * PATCH /api/gifts
- * Quick metadata update (e.g. rename draft).
+ * Quick metadata update (e.g. rename draft). Enforces strict ownership.
  */
 export async function PATCH(request: NextRequest) {
   try {
-    const userId = await getAuthenticatedUserId(request);
-    if (!userId) {
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-    }
-
     const { id, title, recipient_name } = await request.json();
     if (!id) {
       return NextResponse.json({ error: 'Card ID is required' }, { status: 400 });
+    }
+
+    const ownership = await requireGiftOwnership(request, id);
+    if (!ownership.ok) {
+      return NextResponse.json({ error: ownership.error }, { status: ownership.status });
     }
 
     if (title !== undefined) {
@@ -788,28 +858,36 @@ export async function PATCH(request: NextRequest) {
       }
     }
 
-    let updatedGift: Gift | null = null;
-    for (const [slug, gift] of Object.entries(MOCK_GIFTS)) {
-      if (gift.id === id && gift.owner_id === userId) {
-        if (title !== undefined) gift.title = title.trim();
-        if (recipient_name !== undefined) gift.recipient_name = recipient_name.trim();
-        gift.updated_at = new Date().toISOString();
-        updatedGift = gift;
+    const updatedGift = { ...ownership.gift };
+    if (title !== undefined) updatedGift.title = title.trim();
+    if (recipient_name !== undefined) updatedGift.recipient_name = recipient_name.trim();
+    updatedGift.updated_at = new Date().toISOString();
+
+    if (MOCK_GIFTS[updatedGift.slug]) {
+      MOCK_GIFTS[updatedGift.slug] = updatedGift;
+    }
+
+    if (isValidUuid(id)) {
+      try {
+        const supabaseAdmin = createAdminClient();
+        const updates: Record<string, any> = { updated_at: updatedGift.updated_at };
+        if (title !== undefined) updates.title = title.trim();
+        if (recipient_name !== undefined) updates.recipient_name = recipient_name.trim();
+
+        let query = supabaseAdmin.from('gifts').update(updates).eq('id', id);
+        if (!ownership.user.isDeveloper) {
+          query = query.eq('owner_id', ownership.user.userId);
+        }
+        await query;
+      } catch (err) {
+        console.warn('DB update note:', err);
       }
     }
 
-    try {
-      const supabaseAdmin = createAdminClient();
-      const updates: Record<string, any> = { updated_at: new Date().toISOString() };
-      if (title !== undefined) updates.title = title.trim();
-      if (recipient_name !== undefined) updates.recipient_name = recipient_name.trim();
-
-      await supabaseAdmin.from('gifts').update(updates).eq('id', id).eq('owner_id', userId);
-    } catch (err) {
-      console.warn('DB update note:', err);
-    }
-
-    return NextResponse.json({ success: true, gift: updatedGift });
+    return NextResponse.json({
+      success: true,
+      gift: { ...updatedGift, password_hash: undefined },
+    });
   } catch (error: any) {
     return NextResponse.json({ error: error.message }, { status: 500 });
   }
@@ -817,31 +895,45 @@ export async function PATCH(request: NextRequest) {
 
 /**
  * DELETE /api/gifts
- * Deletes a draft or card owned by the user.
+ * Deletes a draft or card owned by the authenticated user.
  */
 export async function DELETE(request: NextRequest) {
   try {
-    const userId = await getAuthenticatedUserId(request);
-    if (!userId) {
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-    }
-
-    const { id } = await request.json();
+    const body = await request.json().catch(() => ({}));
+    const { id, confirm } = body;
     if (!id) {
       return NextResponse.json({ error: 'Card ID is required' }, { status: 400 });
     }
 
+    const ownership = await requireGiftOwnership(request, id);
+    if (!ownership.ok) {
+      return NextResponse.json({ error: ownership.error }, { status: ownership.status });
+    }
+
+    if (confirm !== true) {
+      return NextResponse.json(
+        { error: 'Explicit confirmation (confirm: true) is required to delete a gift.' },
+        { status: 400 }
+      );
+    }
+
     for (const [slug, gift] of Object.entries(MOCK_GIFTS)) {
-      if (gift.id === id && gift.owner_id === userId) {
+      if (gift.id === id) {
         delete MOCK_GIFTS[slug];
       }
     }
 
-    try {
-      const supabaseAdmin = createAdminClient();
-      await supabaseAdmin.from('gifts').delete().eq('id', id).eq('owner_id', userId);
-    } catch (err) {
-      console.warn('DB delete note:', err);
+    if (isValidUuid(id)) {
+      try {
+        const supabaseAdmin = createAdminClient();
+        let query = supabaseAdmin.from('gifts').delete().eq('id', id);
+        if (!ownership.user.isDeveloper) {
+          query = query.eq('owner_id', ownership.user.userId);
+        }
+        await query;
+      } catch (err) {
+        console.warn('DB delete note:', err);
+      }
     }
 
     return NextResponse.json({ success: true, message: 'Card deleted successfully' });

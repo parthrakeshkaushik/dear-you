@@ -3,6 +3,7 @@
 import React from 'react';
 import { motion } from 'framer-motion';
 import { Sparkles, ArrowDown, Gift, Music, Headphones } from 'lucide-react';
+import { sanitizeAssetUrl } from '@/lib/security/html-escape.mjs';
 
 interface WelcomeScreenProps {
   recipientName: string;
@@ -31,13 +32,15 @@ export function WelcomeScreen({
       ? buttonText
       : 'Start Your Journey';
 
+  const safeCoverImage = sanitizeAssetUrl(coverImage);
+
   return (
     <section className="relative min-h-[92vh] flex flex-col items-center justify-center px-6 py-16 text-center select-none">
       {/* Optional Cover Ambient Backing */}
-      {coverImage && (
+      {safeCoverImage && (
         <div
           className="absolute inset-0 opacity-15 bg-center bg-cover blur-md -z-10"
-          style={{ backgroundImage: `url(${coverImage})` }}
+          style={{ backgroundImage: `url("${safeCoverImage.replace(/"/g, '%22')}")` }}
         />
       )}
 

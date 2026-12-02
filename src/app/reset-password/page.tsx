@@ -235,8 +235,9 @@ function ResetPasswordContent() {
       // Success!
       setSuccessMessage('Your password has been successfully updated! Redirecting to sign in...');
 
-      // Invalidate recovery session so user starts fresh with newly set credentials
+      // Globally revoke recovery & any previously active sessions across all devices
       try {
+        await fetch('/api/auth/logout?global=true', { method: 'POST' });
         await supabase.auth.signOut();
       } catch {}
 

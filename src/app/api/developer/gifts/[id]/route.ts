@@ -1,7 +1,17 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { z } from 'zod';
 import { getAuthenticatedDeveloper, logDeveloperAction } from '@/lib/auth/roles';
+
+const giftModerationSchema = z.object({
+  action: z.enum(['pause', 'resume', 'unpublish', 'delete', 'restore']),
+  reason: z.string().trim().max(500).optional(),
+  confirm: z.boolean().optional(),
+});
 import { createAdminClient } from '@/lib/supabase/admin';
 import { getGiftWithChildCollections } from '@/lib/gifts/fetch-gift';
+import { isValidUuid } from '@/lib/security/path-and-url';
+import { validateSlugParam } from '@/lib/security/query-validation';
+import { MOCK_GIFTS } from '@/lib/mock-data';
 
 interface RouteContext {
   params: {
@@ -19,21 +29,30 @@ export async function GET(request: NextRequest, { params }: RouteContext) {
   }
 
   const giftIdOrSlug = params.id;
+  const isUuid = isValidUuid(giftIdOrSlug);
+  const slugCheck = validateSlugParam(giftIdOrSlug);
+  if (!isUuid && !slugCheck.valid) {
+    return NextResponse.json(
+      { error: 'Invalid gift ID or slug format.' },
+      { status: 400 }
+    );
+  }
 
   try {
     const supabaseAdmin = createAdminClient();
 
-    // Query gift by ID or slug
+    // Query gift by validated UUID or strict slug (safe parameterized eq filter)
     let query = supabaseAdmin.from('gifts').select('*');
-    if (giftIdOrSlug.includes('-') && giftIdOrSlug.length > 20) {
-      query = query.or(`id.eq.${giftIdOrSlug},slug.eq.${giftIdOrSlug}`);
+    if (isUuid) {
+      query = query.eq('id', giftIdOrSlug);
     } else {
-      query = query.eq('slug', giftIdOrSlug);
+      query = query.eq('slug', slugCheck.normalized);
     }
 
     const { data: giftRecord } = await query.maybeSingle();
 
-    let gift = await getGiftWithChildCollections(giftIdOrSlug);
+    const targetSlug = giftRecord?.slug || giftIdOrSlug;
+    let gift = await getGiftWithChildCollections(targetSlug);
     if (!gift && giftRecord) {
       gift = giftRecord as any;
     }
@@ -92,8 +111,22 @@ export async function PATCH(request: NextRequest, { params }: RouteContext) {
   }
 
   const giftIdOrSlug = params.id;
-  const body = await request.json();
-  const { action, reason } = body;
+  const rawBody = await request.json().catch(() => ({}));
+  const parsed = giftModerationSchema.safeParse(rawBody);
+  if (!parsed.success) {
+    return NextResponse.json(
+      { error: 'Invalid moderation payload.', issues: parsed.error.issues },
+      { status: 400 }
+    );
+  }
+  const { action, reason, confirm } = parsed.data;
+
+  if (action === 'delete' && confirm !== true) {
+    return NextResponse.json(
+      { error: 'Explicit confirmation (confirm: true) is required to soft-delete a gift.' },
+      { status: 400 }
+    );
+  }
 
   try {
     const supabaseAdmin = createAdminClient();
@@ -147,33 +180,51 @@ export async function PATCH(request: NextRequest, { params }: RouteContext) {
         );
     }
 
-    // Determine whether to match by ID or slug
+    // Determine whether to match by validated UUID or slug
     let query = supabaseAdmin.from('gifts').update(updatePayload);
-    if (giftIdOrSlug.includes('-') && giftIdOrSlug.length > 20) {
-      query = query.or(`id.eq.${giftIdOrSlug},slug.eq.${giftIdOrSlug}`);
+    if (isValidUuid(giftIdOrSlug)) {
+      query = query.eq('id', giftIdOrSlug);
     } else {
       query = query.eq('slug', giftIdOrSlug);
     }
 
-    const { data: updated, error } = await query.select().maybeSingle();
+    const { data: updated } = await query.select().maybeSingle();
+
+    const memGift =
+      MOCK_GIFTS[giftIdOrSlug] ||
+      Object.values(MOCK_GIFTS).find(
+        (g) => g.id === giftIdOrSlug || g.slug === giftIdOrSlug
+      );
+
+    if (!updated && !memGift) {
+      return NextResponse.json({ error: 'Gift not found' }, { status: 404 });
+    }
+
+    if (memGift) {
+      memGift.moderation_status = updatePayload.moderation_status;
+      if ('deleted_at' in updatePayload) {
+        (memGift as any).deleted_at = updatePayload.deleted_at;
+      }
+    }
 
     // Log the moderation action
     await logDeveloperAction({
       developerId: authCheck.userId,
       developerEmail: authCheck.email || 'developer',
       actionType,
-      targetGiftId: updated?.id || giftIdOrSlug,
+      targetGiftId: updated?.id || memGift?.id || giftIdOrSlug,
       details: {
         action,
         reason: reason || null,
-        slug: updated?.slug || giftIdOrSlug,
+        slug: updated?.slug || memGift?.slug || giftIdOrSlug,
       },
     });
 
+    const resultGift = updated || memGift;
     return NextResponse.json({
       success: true,
       action,
-      gift: updated,
+      gift: resultGift ? { ...resultGift, password_hash: undefined } : null,
     });
   } catch (err: any) {
     return NextResponse.json(

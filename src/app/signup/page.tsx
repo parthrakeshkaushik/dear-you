@@ -107,15 +107,16 @@ export default function SignUpPage() {
         console.warn('Sign-in follow-up note:', signInErr.message);
       }
 
-      // 4. Ensure server session cookie is confirmed for 14 days
-      const finalUserId = authData?.user?.id || data.userId;
-      if (finalUserId) {
+      // 4. Ensure server session cookie is confirmed for 14 days using verified session token
+      if (authData?.user?.id && authData?.session?.access_token) {
         try {
           await fetch('/api/auth/session', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${authData.session.access_token}`,
+            },
             body: JSON.stringify({
-              userId: finalUserId,
               rememberDays: 14,
             }),
           });

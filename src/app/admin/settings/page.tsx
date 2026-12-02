@@ -101,8 +101,6 @@ function SettingsContent() {
           if (sessData.authenticated && isMounted) {
             const email = (sessData.email || '').toLowerCase().trim();
             const isDev =
-              email === 'kaushikparth363@gmail.com' ||
-              email === 'kaushikparth353@gmail.com' ||
               sessData.role === 'developer' ||
               sessData.isDeveloper === true;
 
@@ -130,16 +128,12 @@ function SettingsContent() {
 
         if (user && isMounted) {
           const email = (user.email || '').toLowerCase().trim();
-          const isDev =
-            email === 'kaushikparth363@gmail.com' ||
-            email === 'kaushikparth353@gmail.com' ||
-            user.app_metadata?.role === 'developer';
-
           let resolvedDisplayName =
             user.user_metadata?.display_name ||
             user.user_metadata?.full_name ||
             user.user_metadata?.name ||
             null;
+          let resolvedIsDev = user.app_metadata?.role === 'developer';
 
           try {
             const { data: dbUser } = await supabase
@@ -150,7 +144,12 @@ function SettingsContent() {
             if (dbUser?.display_name) {
               resolvedDisplayName = dbUser.display_name;
             }
+            if (dbUser?.role === 'developer') {
+              resolvedIsDev = true;
+            }
           } catch {}
+
+          const isDev = resolvedIsDev;
 
           const resolved: UserProfile = {
             id: user.id,

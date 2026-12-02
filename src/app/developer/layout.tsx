@@ -24,17 +24,6 @@ import {
 import { createClient } from '@/lib/supabase/client';
 import { PlatformThemeToggle } from '@/components/common/PlatformThemeToggle';
 
-const AUTHORIZED_DEVELOPER_EMAILS = [
-  'kaushikparth363@gmail.com',
-  'kaushikparth353@gmail.com',
-];
-
-function isAuthorizedDev(email?: string | null): boolean {
-  if (!email) return false;
-  const clean = email.trim().toLowerCase();
-  return AUTHORIZED_DEVELOPER_EMAILS.some((dev) => dev.toLowerCase() === clean);
-}
-
 interface DeveloperLayoutProps {
   children: React.ReactNode;
 }
@@ -130,9 +119,7 @@ export default function DeveloperLayout({ children }: DeveloperLayoutProps) {
           if (sessData.authenticated && sessData.email && isMounted) {
             const email = sessData.email.toLowerCase().trim();
             const authorized =
-              isAuthorizedDev(email) ||
-              sessData.role === 'developer' ||
-              sessData.isDeveloper === true;
+              sessData.role === 'developer' || sessData.isDeveloper === true;
 
             if (authorized) {
               setDeveloperEmail(email);
@@ -153,8 +140,7 @@ export default function DeveloperLayout({ children }: DeveloperLayoutProps) {
           if (profData.user && isMounted) {
             const email = (profData.user.email || '').toLowerCase().trim();
             const authorized =
-              isAuthorizedDev(email) ||
-              profData.user.role === 'developer';
+              profData.user.role === 'developer' || profData.user.isDeveloper === true;
 
             if (authorized) {
               setDeveloperEmail(email);
@@ -165,23 +151,27 @@ export default function DeveloperLayout({ children }: DeveloperLayoutProps) {
         }
       } catch {}
 
-      // 3. Fallback: Supabase client auth session
+      // 3. Fallback: verify active Supabase token with server-side session verification
       try {
         const supabase = createClient();
         const {
-          data: { user },
-        } = await supabase.auth.getUser();
+          data: { session },
+        } = await supabase.auth.getSession();
 
-        if (user && isMounted) {
-          const email = (user.email || '').toLowerCase().trim();
-          const authorized =
-            isAuthorizedDev(email) ||
-            user.app_metadata?.role === 'developer';
-
-          if (authorized) {
-            setDeveloperEmail(email);
-            setAuthStatus('authorized');
-            return;
+        if (session?.access_token && isMounted) {
+          const bearerRes = await fetch('/api/auth/profile', {
+            headers: { Authorization: `Bearer ${session.access_token}` },
+          });
+          if (bearerRes.ok) {
+            const bearerData = await bearerRes.json();
+            if (
+              bearerData.user &&
+              (bearerData.user.role === 'developer' || bearerData.user.isDeveloper === true)
+            ) {
+              setDeveloperEmail((bearerData.user.email || '').toLowerCase().trim());
+              setAuthStatus('authorized');
+              return;
+            }
           }
         }
       } catch (clientErr) {

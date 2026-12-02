@@ -16,7 +16,9 @@ export default function LandingPage() {
     if (typeof window !== 'undefined' && window.location.hash) {
       const hash = window.location.hash;
       if (hash.includes('type=recovery') || (hash.includes('access_token=') && !hash.includes('type=signup'))) {
-        window.location.replace('/reset-password' + hash);
+        const target = new URL('/reset-password', window.location.origin);
+        target.hash = hash.replace(/[\r\n]/g, '');
+        window.location.replace(target.toString());
         return;
       }
     }

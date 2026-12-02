@@ -1,18 +1,29 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createServerClient } from '@supabase/ssr';
 import type { EmailOtpType } from '@supabase/supabase-js';
+import { sanitizeRedirectPath } from '@/lib/security/path-and-url';
+import { consumeRateLimit, getClientIp } from '@/lib/security/rate-limiter';
 
 export const dynamic = 'force-dynamic';
 
 export async function GET(request: NextRequest) {
   const requestUrl = new URL(request.url);
+  const ip = getClientIp(request);
+  const rate = consumeRateLimit(`auth_cb:${ip}`, 20, 5 * 60 * 1000);
+  if (!rate.allowed) {
+    return NextResponse.json(
+      { error: 'Too many authentication callback requests. Please wait and retry.' },
+      { status: 429 }
+    );
+  }
+
   const code = requestUrl.searchParams.get('code');
   const token_hash = requestUrl.searchParams.get('token_hash');
   const type = requestUrl.searchParams.get('type') as EmailOtpType | null;
 
   const isRecovery = type === 'recovery' || requestUrl.searchParams.get('next') === '/reset-password';
   const defaultNext = isRecovery ? '/reset-password' : '/admin';
-  const next = requestUrl.searchParams.get('next') || defaultNext;
+  const next = sanitizeRedirectPath(requestUrl.searchParams.get('next'), defaultNext);
 
   const origin = requestUrl.origin;
   const targetRedirectUrl = isRecovery ? `${origin}/reset-password` : `${origin}${next}?verified=true`;
@@ -58,6 +69,6 @@ export async function GET(request: NextRequest) {
     return NextResponse.redirect(`${origin}/reset-password?error=expired`);
   }
 
-  // Redirect to verified onboarding or verification notice
-  return NextResponse.redirect(`${origin}/admin?verified=true`);
+  // Never confirm or grant onboarding access when neither code nor token_hash verified
+  return NextResponse.redirect(`${origin}/login?error=verification_failed`);
 }

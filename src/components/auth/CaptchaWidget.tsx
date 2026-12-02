@@ -101,7 +101,10 @@ export default function CaptchaWidget({
     setTimeout(() => {
       setIsSimulating(false);
       setIsSimulatedVerified(true);
-      const testToken = `test_valid_captcha_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
+      const randUuid = typeof window !== 'undefined' && window.crypto?.randomUUID
+        ? window.crypto.randomUUID().slice(0, 8)
+        : Date.now().toString(36);
+      const testToken = `test_valid_captcha_${Date.now()}_${randUuid}`;
       onVerify(testToken);
     }, 600);
   };

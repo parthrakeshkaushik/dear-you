@@ -1,13 +1,28 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createAdminClient } from '@/lib/supabase/admin';
 import { isDisposableEmail } from '@/lib/security/disposable-email';
-import { checkRateLimit } from '@/lib/security/rate-limiter';
+import { consumeRateLimit, getClientIp } from '@/lib/security/rate-limiter';
 import { safeUpsertAdminUser } from '@/lib/security/otp-store';
+import { findDisallowedPrivilegedFields } from '@/lib/auth/roles';
 import {
   signSessionExpiryToken,
   setSessionCookies,
   DEFAULT_SESSION_DAYS,
 } from '@/lib/auth/persistent-session';
+
+const RESTRICTED_REGISTRATION_FIELDS = [
+  'role',
+  'isDeveloper',
+  'isAdmin',
+  'is_super_admin',
+  'account_status',
+  'accountStatus',
+  'app_metadata',
+  'user_metadata',
+  'email_verified',
+  'phone_verified',
+  'permissions',
+] as const;
 
 /**
  * Direct, OTP-free registration endpoint.
@@ -18,9 +33,17 @@ import {
 export async function POST(request: NextRequest) {
   try {
     const body = await request.json();
+    const disallowed = findDisallowedPrivilegedFields(body, RESTRICTED_REGISTRATION_FIELDS);
+    if (disallowed.length > 0) {
+      return NextResponse.json(
+        { error: 'Forbidden: Privileged role or verification attributes cannot be supplied during registration.' },
+        { status: 403 }
+      );
+    }
+
     const { full_name, email, password, terms_accepted } = body;
 
-    const ip = request.headers.get('x-forwarded-for') || '127.0.0.1';
+    const ip = getClientIp(request);
 
     // 1. Validate Terms & Conditions Checkbox
     if (!terms_accepted) {
@@ -42,7 +65,7 @@ export async function POST(request: NextRequest) {
     // 3. Validate Email
     const cleanEmail = email?.trim()?.toLowerCase();
     const emailRegex = /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/;
-    if (!cleanEmail || !emailRegex.test(cleanEmail)) {
+    if (!cleanEmail || cleanEmail.length > 254 || !emailRegex.test(cleanEmail)) {
       return NextResponse.json(
         { error: 'Please enter a valid email address.' },
         { status: 400 }
@@ -64,14 +87,16 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // 5. Rate Limit Registration Attempts (10 per 15 minutes per IP)
-    const rateCheck = checkRateLimit(`reg:${ip}`, 10, 15 * 60 * 1000);
-    if (!rateCheck.allowed) {
+    // 5. Consume Rate Limit Registration Attempts (10 per 15 min IP / 5 per 15 min email)
+    const ipRate = consumeRateLimit(`reg:${ip}`, 10, 15 * 60 * 1000);
+    const emailRate = consumeRateLimit(`reg:email:${cleanEmail}`, 5, 15 * 60 * 1000);
+    if (!ipRate.allowed || !emailRate.allowed) {
+      const waitSeconds = Math.max(ipRate.retryAfterSeconds || 0, emailRate.retryAfterSeconds || 0, 60);
       return NextResponse.json(
         {
-          error: `Too many registration attempts. Please wait ${rateCheck.retryAfterSeconds} seconds.`,
+          error: `Too many registration attempts. Please wait ${waitSeconds} seconds.`,
         },
-        { status: 429 }
+        { status: 429, headers: { 'Retry-After': String(waitSeconds) } }
       );
     }
 
@@ -85,54 +110,42 @@ export async function POST(request: NextRequest) {
     );
 
     if (existingAuthUser) {
-      // If user exists and is already confirmed
-      if (existingAuthUser.email_confirmed_at) {
-        return NextResponse.json(
-          { error: 'An account with this email address already exists. Please sign in.' },
-          { status: 409 }
-        );
-      }
+      return NextResponse.json(
+        { error: 'An account with this email address already exists. Please sign in.' },
+        { status: 409 }
+      );
+    }
 
-      // Unconfirmed previous signup: immediately confirm and update password
-      userId = existingAuthUser.id;
-      await supabaseAdmin.auth.admin.updateUserById(userId, {
+    // Create fresh user directly with email_confirm: true (role locked server-side to creator)
+    const { data: createData, error: createError } =
+      await supabaseAdmin.auth.admin.createUser({
+        email: cleanEmail,
         password,
         email_confirm: true,
+        app_metadata: {
+          role: 'creator',
+        },
         user_metadata: {
           display_name: displayName,
           registration_method: 'email',
           email_verified: true,
         },
       });
-    } else {
-      // Create fresh user directly with email_confirm: true (no OTP needed)
-      const { data: createData, error: createError } =
-        await supabaseAdmin.auth.admin.createUser({
-          email: cleanEmail,
-          password,
-          email_confirm: true,
-          user_metadata: {
-            display_name: displayName,
-            registration_method: 'email',
-            email_verified: true,
-          },
-        });
 
-      if (createError) {
-        if (
-          createError.message.includes('already') ||
-          createError.message.includes('registered')
-        ) {
-          return NextResponse.json(
-            { error: 'An account with this email address already exists. Please sign in.' },
-            { status: 409 }
-          );
-        }
-        return NextResponse.json({ error: createError.message }, { status: 400 });
+    if (createError) {
+      if (
+        createError.message.includes('already') ||
+        createError.message.includes('registered')
+      ) {
+        return NextResponse.json(
+          { error: 'An account with this email address already exists. Please sign in.' },
+          { status: 409 }
+        );
       }
-
-      userId = createData?.user?.id || null;
+      return NextResponse.json({ error: createError.message }, { status: 400 });
     }
+
+    userId = createData?.user?.id || null;
 
     if (!userId) {
       return NextResponse.json(
@@ -170,7 +183,9 @@ export async function POST(request: NextRequest) {
     const rememberDays = 14;
     const { token, expiresAt, maxAgeSeconds } = await signSessionExpiryToken(
       userId,
-      rememberDays
+      rememberDays,
+      cleanEmail,
+      'creator'
     );
 
     const response = NextResponse.json({

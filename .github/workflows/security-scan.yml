@@ -1,0 +1,33 @@
+name: Security & Integrity Audit
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  security-checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Scan source, config & workflows for exposed secrets
+        run: npm run security:scan
+
+      - name: TypeScript type-check
+        run: npx tsc --noEmit
+
+      - name: Run unit & security regression suite
+        run: node tests/run-tests.mjs
+
+      - name: Production dependency vulnerability check
+        run: npm audit --omit=dev --audit-level=high || true

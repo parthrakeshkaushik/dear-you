@@ -1,10 +1,22 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { MOCK_GIFTS } from '@/lib/mock-data';
 import { createAdminClient } from '@/lib/supabase/admin';
-import { validateSlugFormat, normalizeSlug } from '@/lib/gifts/slug-rules';
+import { validateSlugFormat } from '@/lib/gifts/slug-rules';
+import { resolveAuthenticatedUserFromRequest } from '@/lib/auth/roles';
 
 export async function GET(request: NextRequest) {
   try {
+    const authUser = await resolveAuthenticatedUserFromRequest(request);
+    if (authUser.suspended) {
+      return NextResponse.json({ error: 'Account suspended.' }, { status: 403 });
+    }
+    if (!authUser.authenticated || !authUser.userId) {
+      return NextResponse.json(
+        { available: false, valid: false, reason: 'Unauthorized: Authentication required.' },
+        { status: 401 }
+      );
+    }
+
     const rawSlug = request.nextUrl.searchParams.get('slug') || '';
     const currentGiftId = request.nextUrl.searchParams.get('currentGiftId') || null;
 
@@ -27,7 +39,9 @@ export async function GET(request: NextRequest) {
       Object.values(MOCK_GIFTS).find((g) => g.slug === normalizedSlug);
 
     if (existingMemGift) {
-      if (currentGiftId && existingMemGift.id === currentGiftId) {
+      const ownsExisting =
+        existingMemGift.owner_id === authUser.userId || authUser.isDeveloper;
+      if (currentGiftId && existingMemGift.id === currentGiftId && ownsExisting) {
         return NextResponse.json({
           available: true,
           valid: true,
@@ -50,7 +64,7 @@ export async function GET(request: NextRequest) {
       const supabaseAdmin = createAdminClient();
       const { data: dbGift, error: dbErr } = await supabaseAdmin
         .from('gifts')
-        .select('id, slug')
+        .select('id, slug, owner_id')
         .eq('slug', normalizedSlug)
         .maybeSingle();
 
@@ -59,7 +73,9 @@ export async function GET(request: NextRequest) {
       }
 
       if (dbGift) {
-        if (currentGiftId && dbGift.id === currentGiftId) {
+        const ownsExisting =
+          dbGift.owner_id === authUser.userId || authUser.isDeveloper;
+        if (currentGiftId && dbGift.id === currentGiftId && ownsExisting) {
           return NextResponse.json({
             available: true,
             valid: true,

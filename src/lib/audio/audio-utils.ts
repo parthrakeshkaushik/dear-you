@@ -5,9 +5,24 @@
  * magic byte authentication, and playback trimming constraints.
  */
 
+import { scanBufferForMalwareAndPolyglots } from '../security/file-security.mjs';
+
 export const MAX_AUDIO_FILE_SIZE_BYTES = 10 * 1024 * 1024; // 10 MB
 export const MAX_AUDIO_DURATION_SECONDS = 300; // 5 minutes (300 seconds)
 export const MIN_TRIM_DURATION_SECONDS = 5; // Minimum 5 seconds for trimmed segment
+
+const ALLOWED_M4A_BRANDS = new Set([
+  'M4A ',
+  'M4B ',
+  'M4P ',
+  'mp42',
+  'mp41',
+  'isom',
+  'iso2',
+  'iso5',
+  'iso6',
+  'f4a ',
+]);
 
 export interface AudioValidationResult {
   valid: boolean;
@@ -22,9 +37,32 @@ export interface TrimValidationResult {
   endTime?: number;
 }
 
+function isValidMpegAudioFrame(buffer: Buffer, offset: number): boolean {
+  if (offset + 3 >= buffer.length) return false;
+  const b0 = buffer[offset];
+  const b1 = buffer[offset + 1];
+  const b2 = buffer[offset + 2];
+
+  // Frame sync (11 bits set)
+  if (b0 !== 0xff || (b1 & 0xe0) !== 0xe0) return false;
+
+  const version = (b1 >> 3) & 0x03; // 1 = reserved
+  const layer = (b1 >> 1) & 0x03; // 0 = reserved, 1 = Layer III (MP3)
+  const bitrateIdx = (b2 >> 4) & 0x0f; // 0 = free, 15 = bad
+  const sampleRateIdx = (b2 >> 2) & 0x03; // 3 = reserved
+
+  return (
+    version !== 1 &&
+    layer === 1 &&
+    bitrateIdx > 0 &&
+    bitrateIdx < 15 &&
+    sampleRateIdx !== 3
+  );
+}
+
 /**
- * Validate audio file buffer format by checking real magic bytes,
- * preventing malicious scripts or renamed executables from executing.
+ * Validate audio file buffer format by checking strict magic bytes, container bounds,
+ * and malware/polyglot signatures, preventing disguised executables or scripts.
  */
 export function validateAudioBufferMagicBytes(buffer: Buffer): AudioValidationResult {
   if (!buffer || buffer.length < 12) {
@@ -38,30 +76,59 @@ export function validateAudioBufferMagicBytes(buffer: Buffer): AudioValidationRe
     };
   }
 
-  // 1. Check MP3: ID3v2 tag (bytes 0-2: "ID3")
+  // Malware, executable binary, and polyglot script scan
+  const scan = scanBufferForMalwareAndPolyglots(buffer, 'audio');
+  if (!scan.clean) {
+    return {
+      valid: false,
+      error: scan.threat || 'Uploaded audio failed malware and payload security screening.',
+    };
+  }
+
+  // 1. Check MP3: ID3v2 header ("ID3" + valid version 2..4 + synchsafe size bytes)
   if (buffer[0] === 0x49 && buffer[1] === 0x44 && buffer[2] === 0x33) {
+    const majorVersion = buffer[3];
+    const revision = buffer[4];
+    const synchsafeValid =
+      (buffer[6] & 0x80) === 0 &&
+      (buffer[7] & 0x80) === 0 &&
+      (buffer[8] & 0x80) === 0 &&
+      (buffer[9] & 0x80) === 0;
+    if (majorVersion >= 2 && majorVersion <= 4 && revision !== 0xff && synchsafeValid) {
+      return { valid: true, detectedFormat: 'mp3' };
+    }
+    return {
+      valid: false,
+      error: 'Corrupted or forged ID3v2 audio header detected.',
+    };
+  }
+
+  // 2. Check MP3: MPEG Layer III Sync Frame at offset 0 or strictly following leading zero padding
+  let paddingOffset = 0;
+  while (paddingOffset < Math.min(buffer.length - 4, 64) && buffer[paddingOffset] === 0x00) {
+    paddingOffset++;
+  }
+  if (isValidMpegAudioFrame(buffer, paddingOffset)) {
     return { valid: true, detectedFormat: 'mp3' };
   }
 
-  // 2. Check MP3: MPEG Audio Sync Word (0xFF followed by 0xFB, 0xF3, or 0xF2)
-  for (let i = 0; i < Math.min(buffer.length - 1, 1024); i++) {
-    if (buffer[i] === 0xff && (buffer[i + 1] & 0xe0) === 0xe0) {
-      return { valid: true, detectedFormat: 'mp3' };
-    }
-  }
-
-  // 3. Check M4A / MP4 Audio: ftyp box within first 32 bytes
-  // Usually bytes 4-7 are "ftyp" (0x66 0x74 0x79 0x70)
-  for (let i = 0; i < Math.min(buffer.length - 8, 32); i++) {
-    if (
-      buffer[i] === 0x66 &&
-      buffer[i + 1] === 0x74 &&
-      buffer[i + 2] === 0x79 &&
-      buffer[i + 3] === 0x70
-    ) {
-      // Check brand (e.g. M4A , isom, mp42)
+  // 3. Check M4A / MP4 Audio: ISO BMFF `ftyp` box strictly at bytes 4..7 with approved audio brand
+  if (
+    buffer.length >= 16 &&
+    buffer[4] === 0x66 &&
+    buffer[5] === 0x74 &&
+    buffer[6] === 0x79 &&
+    buffer[7] === 0x70
+  ) {
+    const boxSize = buffer.readUInt32BE(0);
+    const brand = buffer.subarray(8, 12).toString('ascii');
+    if (boxSize >= 16 && boxSize <= 1024 && ALLOWED_M4A_BRANDS.has(brand)) {
       return { valid: true, detectedFormat: 'm4a' };
     }
+    return {
+      valid: false,
+      error: 'Unsupported M4A/MP4 container brand or malformed ftyp header.',
+    };
   }
 
   return {

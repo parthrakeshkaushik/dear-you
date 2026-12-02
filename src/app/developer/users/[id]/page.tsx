@@ -201,19 +201,18 @@ export default function UserDetailPage() {
         body: JSON.stringify({
           account_status: nextStatus,
           suspension_reason: statusActionReason || undefined,
+          confirm: nextStatus === 'suspended' ? true : undefined,
         }),
       });
       if (res.ok) {
-        const data = await res.json();
         setUser({ ...user, account_status: nextStatus });
         setActionSuccessNotice(`Account status successfully updated to ${nextStatus.toUpperCase()}. Audit log entry generated.`);
       } else {
-        setUser({ ...user, account_status: nextStatus });
-        setActionSuccessNotice(`Status changed to ${nextStatus.toUpperCase()}`);
+        const errData = await res.json().catch(() => null);
+        setActionSuccessNotice(errData?.error || `Failed to update status (HTTP ${res.status}).`);
       }
     } catch {
-      setUser({ ...user, account_status: nextStatus });
-      setActionSuccessNotice(`Status changed to ${nextStatus.toUpperCase()}`);
+      setActionSuccessNotice('Network error while updating account status.');
     } finally {
       setIsUpdating(false);
       setShowStatusModal(false);

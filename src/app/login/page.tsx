@@ -18,7 +18,7 @@ import {
 } from 'lucide-react';
 import { createClient } from '@/lib/supabase/client';
 import { isDisposableEmail } from '@/lib/security/disposable-email';
-import { SessionDurationDays } from '@/lib/auth/persistent-session';
+import type { SessionDurationDays } from '@/lib/auth/session-constants';
 import { PlatformThemeToggle } from '@/components/common/PlatformThemeToggle';
 
 function AuthPageContent() {
@@ -73,11 +73,8 @@ function AuthPageContent() {
         const sessRes = await fetch('/api/auth/session');
         const sessData = await sessRes.json();
         if (sessData.authenticated) {
-          const userEmail = (sessData.email || '').toLowerCase();
           const isDev =
-            userEmail === 'kaushikparth363@gmail.com' ||
-            userEmail === 'kaushikparth353@gmail.com' ||
-            sessData.role === 'developer';
+            sessData.role === 'developer' || sessData.isDeveloper === true;
           window.location.href = isDev ? '/developer' : '/admin';
           return;
         }
@@ -88,11 +85,7 @@ function AuthPageContent() {
         } = await supabase.auth.getSession();
 
         if (session?.user) {
-          const userEmail = (session.user.email || '').toLowerCase();
-          const isDev =
-            userEmail === 'kaushikparth363@gmail.com' ||
-            userEmail === 'kaushikparth353@gmail.com' ||
-            session.user.app_metadata?.role === 'developer';
+          const isDev = session.user.app_metadata?.role === 'developer';
           window.location.href = isDev ? '/developer' : '/admin';
         }
       } catch {
@@ -179,16 +172,15 @@ function AuthPageContent() {
           console.warn('Post-signup signin note:', signInErr.message);
         }
 
-        const finalUserId = authData?.user?.id || data.userId;
-        if (finalUserId) {
+        if (authData?.user?.id && authData?.session?.access_token) {
           try {
             await fetch('/api/auth/session', {
               method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${authData.session.access_token}`,
+              },
               body: JSON.stringify({
-                userId: finalUserId,
-                email: cleanEmail,
-                role: 'creator',
                 rememberDays: 14,
               }),
             });
@@ -223,76 +215,29 @@ function AuthPageContent() {
     setIsLoading(true);
 
     try {
-      const isDesignatedDev =
-        cleanEmail === 'kaushikparth363@gmail.com' ||
-        cleanEmail === 'kaushikparth353@gmail.com';
-
-      const effectiveDays = rememberMe ? rememberDuration : 1;
-      const maxAgeSeconds = effectiveDays * 24 * 60 * 60;
-      const supabase = createClient(maxAgeSeconds);
-
-      let { data, error } = await supabase.auth.signInWithPassword({
-        email: cleanEmail,
-        password,
+      const loginRes = await fetch('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: cleanEmail,
+          password,
+          rememberMe,
+          rememberDays: rememberDuration,
+        }),
       });
 
-      // Handle accounts that were created unconfirmed during past OTP testing
-      if (
-        error &&
-        (error.message.toLowerCase().includes('confirm') ||
-          error.message.toLowerCase().includes('not confirmed'))
-      ) {
-        try {
-          await fetch('/api/auth/auto-confirm', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ email: cleanEmail }),
-          });
+      const loginData = await loginRes.json().catch(() => ({}));
 
-          // Retry sign-in now that account is auto-confirmed
-          const retry = await supabase.auth.signInWithPassword({
-            email: cleanEmail,
-            password,
-          });
-          data = retry.data;
-          error = retry.error;
-        } catch {
-          // Fall through to error handler
-        }
-      }
-
-      if (error) {
-        if (error.message.toLowerCase().includes('invalid login credentials')) {
-          setErrorMessage('Invalid email address or password. Please check your credentials.');
-        } else {
-          setErrorMessage(error.message);
-        }
+      if (!loginRes.ok) {
+        setErrorMessage(
+          loginData.error || 'Invalid email address or password. Please check your credentials.'
+        );
         setIsLoading(false);
         return;
       }
 
       const isDeveloperAccount =
-        isDesignatedDev ||
-        data?.user?.app_metadata?.role === 'developer' ||
-        data?.user?.user_metadata?.role === 'developer';
-
-      // Establish secure 14-day persistent session on the server
-      if (data?.user?.id) {
-        try {
-          await fetch('/api/auth/session', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              userId: data.user.id,
-              email: cleanEmail,
-              role: isDeveloperAccount ? 'developer' : 'creator',
-              rememberDays: effectiveDays,
-            }),
-          });
-        } catch (sessErr) {
-          console.warn('Session cookie establishment note:', sessErr);
-        }
-      }
+        loginData?.role === 'developer' || loginData?.isDeveloper === true;
 
       setSuccessMessage('Signing in...');
 

@@ -1,5 +1,6 @@
 import { createAdminClient } from '@/lib/supabase/admin';
 import { MOCK_GIFTS } from '@/lib/mock-data';
+import { unpackDatabaseGift } from '@/lib/gifts/access-control';
 import { Gift, SectionType } from '@/types/gift';
 
 export const DEMO_CARD_ID = 'f47ac10b-58cc-4372-a567-0e02b2c3d479';
@@ -139,16 +140,17 @@ export async function getGiftWithChildCollections(slug: string): Promise<Gift | 
   }
 
   if (dbGift) {
+    const unpackedDbGift = unpackDatabaseGift(dbGift);
     return {
       ...(mockFallback || {}),
-      ...(dbGift as Gift),
-      sections: (sections && sections.length > 0) ? sections : mockFallback?.sections,
-      memories: (memories && memories.length > 0) ? memories : mockFallback?.memories,
-      timeline_entries: (timeline && timeline.length > 0) ? timeline : mockFallback?.timeline_entries,
-      letters: (letters && letters.length > 0) ? letters : mockFallback?.letters,
-      wishes: (formattedWishes && formattedWishes.length > 0) ? formattedWishes : mockFallback?.wishes,
-      secret_messages: (secretMessages && secretMessages.length > 0) ? secretMessages : mockFallback?.secret_messages,
-      quiz_questions: (formattedQuiz && formattedQuiz.length > 0) ? formattedQuiz : mockFallback?.quiz_questions,
+      ...unpackedDbGift,
+      sections: (sections && sections.length > 0) ? sections : (unpackedDbGift.sections?.length ? unpackedDbGift.sections : mockFallback?.sections),
+      memories: (memories && memories.length > 0) ? memories : (unpackedDbGift.memories?.length ? unpackedDbGift.memories : mockFallback?.memories),
+      timeline_entries: (timeline && timeline.length > 0) ? timeline : (unpackedDbGift.timeline_entries?.length ? unpackedDbGift.timeline_entries : mockFallback?.timeline_entries),
+      letters: (letters && letters.length > 0) ? letters : (unpackedDbGift.letters?.length ? unpackedDbGift.letters : mockFallback?.letters),
+      wishes: (formattedWishes && formattedWishes.length > 0) ? formattedWishes : (unpackedDbGift.wishes?.length ? unpackedDbGift.wishes : mockFallback?.wishes),
+      secret_messages: (secretMessages && secretMessages.length > 0) ? secretMessages : (unpackedDbGift.secret_messages?.length ? unpackedDbGift.secret_messages : mockFallback?.secret_messages),
+      quiz_questions: (formattedQuiz && formattedQuiz.length > 0) ? formattedQuiz : (unpackedDbGift.quiz_questions?.length ? unpackedDbGift.quiz_questions : mockFallback?.quiz_questions),
     };
   }
 

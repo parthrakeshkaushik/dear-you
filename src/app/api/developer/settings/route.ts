@@ -1,6 +1,25 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getAuthenticatedDeveloper, logDeveloperAction } from '@/lib/auth/roles';
+import { z } from 'zod';
+import {
+  AUTHORIZED_DEVELOPER_EMAILS,
+  getAuthenticatedDeveloper,
+  logDeveloperAction,
+} from '@/lib/auth/roles';
+
+const settingsUpdateSchema = z.object({
+  maxPhotos: z.coerce.number().int().min(1).max(100).optional(),
+  fields: z
+    .record(
+      z.string(),
+      z.object({
+        maxWords: z.coerce.number().int().min(1).max(20000).optional(),
+        enabled: z.boolean().optional(),
+      })
+    )
+    .optional(),
+});
 import { createAdminClient } from '@/lib/supabase/admin';
+import { readBoundedJsonBody } from '@/lib/security/request-guards';
 import {
   getPlatformContentLimits,
   updatePlatformContentLimits,
@@ -9,9 +28,13 @@ import {
 } from '@/lib/config/content-limits';
 
 export async function GET(request: NextRequest) {
-  // Public or developer check: limits can be queried by anyone (including creator studio),
-  // but developer check informs administrative capabilities
   const authCheck = await getAuthenticatedDeveloper(request);
+  if (!authCheck.isDeveloper) {
+    return NextResponse.json(
+      { error: 'Forbidden: Platform Developer access required' },
+      { status: 403 }
+    );
+  }
 
   try {
     const supabaseAdmin = createAdminClient();
@@ -33,6 +56,7 @@ export async function GET(request: NextRequest) {
     limits,
     isDeveloper: authCheck.isDeveloper,
     developerEmail: authCheck.email,
+    authorizedDevelopers: [...AUTHORIZED_DEVELOPER_EMAILS],
   });
 }
 
@@ -47,7 +71,17 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    const body = await request.json();
+    const bounded = await readBoundedJsonBody(request, 64 * 1024);
+    if (!bounded.ok) return bounded.response;
+    const rawBody = bounded.data;
+    const parsed = settingsUpdateSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      return NextResponse.json(
+        { error: 'Invalid settings schema.', issues: parsed.error.issues },
+        { status: 400 }
+      );
+    }
+    const body = parsed.data;
     const previousLimits = getPlatformContentLimits();
 
     const maxPhotos =
@@ -59,7 +93,7 @@ export async function POST(request: NextRequest) {
 
     if (body.fields && typeof body.fields === 'object') {
       for (const [key, val] of Object.entries(body.fields)) {
-        if (key in fields && val && typeof val === 'object') {
+        if (Object.prototype.hasOwnProperty.call(fields, key) && val && typeof val === 'object') {
           const fieldConfig = val as { maxWords?: number; enabled?: boolean };
           fields[key as keyof typeof fields] = {
             ...fields[key as keyof typeof fields],

@@ -154,10 +154,10 @@ function GiftBuilderInner() {
 
   // Fetch active platform content limits
   useEffect(() => {
-    fetch('/api/developer/settings')
-      .then((res) => res.json())
+    fetch('/api/config/content-limits')
+      .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
-        if (data.limits) {
+        if (data?.limits) {
           setContentLimits(data.limits);
         }
       })
@@ -434,6 +434,21 @@ function GiftBuilderInner() {
   const remainingPhotoSlots = Math.max(0, maxPhotos - totalPhotosCount);
   const isPhotoLimitReached = totalPhotosCount >= maxPhotos;
 
+  const MAX_CLIENT_PHOTO_BYTES = 10 * 1024 * 1024;
+  const ALLOWED_CLIENT_PHOTO_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
+  const ALLOWED_CLIENT_PHOTO_EXTS = new Set(['jpg', 'jpeg', 'png', 'webp', 'gif']);
+
+  const isAcceptedClientPhoto = (file: File): string | null => {
+    const ext = file.name.split('.').pop()?.toLowerCase() || '';
+    if (!ALLOWED_CLIENT_PHOTO_EXTS.has(ext) || (file.type && !ALLOWED_CLIENT_PHOTO_MIMES.has(file.type.toLowerCase()))) {
+      return `Unsupported image format for "${file.name}". Only JPG, PNG, WebP, and GIF images are allowed.`;
+    }
+    if (file.size <= 0 || file.size > MAX_CLIENT_PHOTO_BYTES) {
+      return `Image "${file.name}" exceeds the 10 MB file size limit or is empty.`;
+    }
+    return null;
+  };
+
   // Upload handler for memories with 15-photo maximum enforcement
   const handlePhotoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
@@ -448,15 +463,27 @@ function GiftBuilderInner() {
     }
 
     const fileList = Array.from(files);
-    let filesToAccept = fileList;
+    const validFiles: File[] = [];
+    for (const file of fileList) {
+      const err = isAcceptedClientPhoto(file);
+      if (err) {
+        setPhotoUploadNotice(err);
+        continue;
+      }
+      validFiles.push(file);
+    }
 
-    if (fileList.length > remainingPhotoSlots) {
-      filesToAccept = fileList.slice(0, remainingPhotoSlots);
+    if (validFiles.length === 0) {
+      e.target.value = '';
+      return;
+    }
+
+    let filesToAccept = validFiles;
+    if (validFiles.length > remainingPhotoSlots) {
+      filesToAccept = validFiles.slice(0, remainingPhotoSlots);
       setPhotoUploadNotice(
-        `You selected ${fileList.length} photos, but only ${remainingPhotoSlots} slot(s) remain (maximum ${maxPhotos} photos). We added the first ${remainingPhotoSlots}. Please remove existing photos to add more.`
+        `You selected ${validFiles.length} photos, but only ${remainingPhotoSlots} slot(s) remain (maximum ${maxPhotos} photos). We added the first ${remainingPhotoSlots}. Please remove existing photos to add more.`
       );
-    } else {
-      setPhotoUploadNotice(null);
     }
 
     const newMemories: MemoryItem[] = filesToAccept.map((file, idx) => ({
@@ -486,6 +513,14 @@ function GiftBuilderInner() {
     if (!files || files.length === 0 || targetIdx === null || targetIdx === undefined) return;
 
     const file = files[0];
+    const err = isAcceptedClientPhoto(file);
+    if (err) {
+      setPhotoUploadNotice(err);
+      replacingIndexRef.current = null;
+      e.target.value = '';
+      return;
+    }
+
     const newUrl = URL.createObjectURL(file);
     const updated = [...memories];
     if (updated[targetIdx]) {
@@ -1956,7 +1991,7 @@ function GiftBuilderInner() {
                     type="file"
                     ref={fileInputRef}
                     multiple
-                    accept="image/*"
+                    accept="image/jpeg,image/png,image/webp,image/gif"
                     disabled={isPhotoLimitReached}
                     onChange={handlePhotoUpload}
                     className="hidden"
@@ -1964,7 +1999,7 @@ function GiftBuilderInner() {
                   <input
                     type="file"
                     ref={replaceFileInputRef}
-                    accept="image/*"
+                    accept="image/jpeg,image/png,image/webp,image/gif"
                     onChange={handleReplacePhoto}
                     className="hidden"
                   />
