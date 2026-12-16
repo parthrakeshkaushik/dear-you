@@ -1297,6 +1297,40 @@ await check('POST /api/gifts blocks mass assignment of moderation/telemetry fiel
   });
 });
 
+console.log('\n--- 14. Published Gift Canonical /g/[slug] Incognito & Refresh Delivery ---');
+
+await check('Published gift renders dynamically at /g/[slug] without creator session across refreshes', async () => {
+  const pubSlug = `pub-verify-${Date.now()}`;
+  const createRes = await req('/api/gifts', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: userACookie },
+    body: JSON.stringify({
+      recipient_name: 'Public Recipient Check',
+      title: 'Canonical Route Test Card',
+      slug: pubSlug,
+      status: 'published',
+      introduction: 'Warm keepsake check',
+    }),
+  });
+  assert.strictEqual(createRes.status, 200);
+  const { gift: createdGift } = await createRes.json();
+  assert.strictEqual(createdGift.slug, pubSlug);
+
+  // Simulate incognito recipient (no cookies) direct access + refresh
+  const r1 = await req(`/g/${pubSlug}`);
+  const r2 = await req(`/g/${pubSlug}`);
+  assert.strictEqual(r1.status, 200, 'Direct published /g/[slug] URL must return HTTP 200');
+  assert.strictEqual(r2.status, 200, 'Refreshing published /g/[slug] URL must return HTTP 200');
+  const html = await r1.text();
+  assert.ok(html.includes('Public Recipient Check'), 'Recipient name must render in published gift page');
+
+  await req('/api/gifts', {
+    method: 'DELETE',
+    headers: { 'Content-Type': 'application/json', Cookie: userACookie },
+    body: JSON.stringify({ id: createdGift.id, confirm: true }),
+  });
+});
+
 console.log(`\n==============================================`);
 console.log(`🔒 LIVE SECURITY REGRESSION: ${passed}/${total} checks passed.`);
 console.log(`==============================================\n`);

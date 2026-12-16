@@ -12,10 +12,20 @@ export const DEMO_CARD_ID = 'f47ac10b-58cc-4372-a567-0e02b2c3d479';
  * Guarantees that the public demonstration card (/g/demo) always retains its full, rich
  * showcase experience across both recipient and preview views.
  */
-export async function getGiftWithChildCollections(slug: string): Promise<Gift | null> {
+export async function getGiftWithChildCollections(rawSlug: string): Promise<Gift | null> {
+  const decodedSlug = (() => {
+    try {
+      return decodeURIComponent(rawSlug || '');
+    } catch {
+      return rawSlug || '';
+    }
+  })().trim();
+  const slug = decodedSlug.toLowerCase();
+  if (!slug) return null;
+
   const isDemo = slug === 'demo' || slug === 'demo-gift';
   const canonicalDemo = MOCK_GIFTS['demo'] || MOCK_GIFTS['demo-gift'];
-  const mockFallback = MOCK_GIFTS[slug] || (isDemo ? canonicalDemo : null);
+  const mockFallback = MOCK_GIFTS[slug] || MOCK_GIFTS[decodedSlug] || (isDemo ? canonicalDemo : null);
 
   let dbGift: any = null;
   let sections: any[] | null = null;
@@ -28,11 +38,20 @@ export async function getGiftWithChildCollections(slug: string): Promise<Gift | 
 
   try {
     const supabaseAdmin = createAdminClient();
-    const { data } = await supabaseAdmin
+    let { data } = await supabaseAdmin
       .from('gifts')
       .select('*')
       .eq('slug', slug)
       .maybeSingle();
+
+    if (!data && decodedSlug && decodedSlug !== slug) {
+      const altRes = await supabaseAdmin
+        .from('gifts')
+        .select('*')
+        .eq('slug', decodedSlug)
+        .maybeSingle();
+      data = altRes.data || null;
+    }
 
     if (data) {
       dbGift = data;

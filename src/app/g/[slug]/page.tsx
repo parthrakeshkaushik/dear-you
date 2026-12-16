@@ -10,6 +10,9 @@ import { RecipientExperience } from '@/components/recipient/RecipientExperience'
 import { RecipientUnavailableScreen } from '@/components/recipient/RecipientUnavailableScreen';
 import { Gift } from '@/types/gift';
 
+export const dynamic = 'force-dynamic';
+export const revalidate = 0;
+
 interface PageProps {
   params: {
     slug: string;

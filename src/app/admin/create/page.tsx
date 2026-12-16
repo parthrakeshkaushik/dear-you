@@ -142,6 +142,7 @@ function GiftBuilderInner() {
   const [draftId, setDraftId] = useState<string | null>(draftIdParam);
   const [saveStatus, setSaveStatus] = useState<'saved' | 'saving' | 'unsaved' | 'error'>('saved');
   const [lastSavedTime, setLastSavedTime] = useState<string | null>(null);
+  const [localRecoveryDraft, setLocalRecoveryDraft] = useState<any | null>(null);
   const editorScrollPosRef = useRef<number>(0);
   const autosaveTimerRef = useRef<NodeJS.Timeout | null>(null);
   const isInitialLoadRef = useRef(true);
@@ -657,9 +658,18 @@ function GiftBuilderInner() {
     updated_at: new Date().toISOString(),
   };
 
-  // Load existing draft if draftIdParam is present
+  // Load existing draft if draftIdParam is present; otherwise offer local snapshot restore if saved in browser
   useEffect(() => {
     if (!draftIdParam) {
+      try {
+        const rawLocal = localStorage.getItem('dearyou_draft_recovery');
+        if (rawLocal) {
+          const parsed = JSON.parse(rawLocal);
+          if (parsed && (parsed.slug || parsed.recipient_name || parsed.title)) {
+            setLocalRecoveryDraft(parsed);
+          }
+        }
+      } catch {}
       isInitialLoadRef.current = false;
       return;
     }
@@ -1190,10 +1200,78 @@ function GiftBuilderInner() {
     </div>
   );
 
+  const handleRestoreLocalDraft = () => {
+    const g = localRecoveryDraft;
+    if (!g) return;
+    isInitialLoadRef.current = true;
+    if (g.recipient_name) setRecipientName(g.recipient_name);
+    if (g.title) setTitle(g.title);
+    if (g.slug) setSlug(g.slug);
+    if (g.event_type) setEventType(g.event_type);
+    if (g.event_date) setEventDate(g.event_date);
+    if (g.introduction !== undefined) setIntroduction(g.introduction);
+    if (g.cover_image) setCoverImage(g.cover_image);
+    if (g.welcome_heading !== undefined) setWelcomeHeading(g.welcome_heading);
+    if (g.welcome_message !== undefined) setWelcomeMessage(g.welcome_message);
+    if (g.welcome_button_text) setWelcomeButtonText(g.welcome_button_text);
+    if (g.selected_theme) setSelectedTheme(g.selected_theme);
+    if (g.theme_config) setCustomTheme(g.theme_config);
+    if (g.gift_box_message !== undefined) setGiftBoxMessage(g.gift_box_message);
+    if (g.scratch_card_hidden_text !== undefined) setScratchCardHiddenText(g.scratch_card_hidden_text);
+    if (Array.isArray(g.memories)) setMemories(g.memories);
+    if (Array.isArray(g.timeline_entries)) setTimelineEntries(g.timeline_entries);
+    if (Array.isArray(g.quiz_questions)) setQuizQuestions(g.quiz_questions);
+    if (Array.isArray(g.secret_messages)) setSecretMessages(g.secret_messages);
+    if (Array.isArray(g.letters)) setLetters(g.letters);
+    if (Array.isArray(g.wishes)) setWishes(g.wishes.map((w: any) => (typeof w === 'string' ? w : w.wish_text)));
+    if (g.closing_message !== undefined) setClosingMessage(g.closing_message);
+    if (g.password_hint !== undefined) setPasswordHint(g.password_hint);
+    setExpiryEnabled(Boolean(g.expiry_enabled));
+    if (g.music_source !== undefined) setMusicSource(g.music_source);
+    if (g.music_enabled !== undefined) setMusicEnabled(g.music_enabled);
+    if (g.library_track_id) setLibraryTrackId(g.library_track_id);
+    if (g.custom_audio_storage_path) setCustomAudioStoragePath(g.custom_audio_storage_path);
+    if (g.custom_audio_filename) setCustomAudioFilename(g.custom_audio_filename);
+    if (g.music_url) setMusicUrl(g.music_url);
+    if (g.music_title) setMusicTitle(g.music_title);
+    setLocalRecoveryDraft(null);
+    setTimeout(() => {
+      isInitialLoadRef.current = false;
+    }, 50);
+  };
+
   const activePageConfig = WIZARD_PAGES[currentStep - 1];
 
   return (
     <div className="space-y-6">
+      {localRecoveryDraft && (
+        <div className="p-4 rounded-2xl border border-amber-300/70 bg-amber-50 dark:bg-amber-950/40 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="text-xs space-y-0.5">
+            <p className="font-semibold text-amber-900 dark:text-amber-200">
+              Unsaved Browser Draft Found: {localRecoveryDraft.title || localRecoveryDraft.recipient_name || 'Untitled Gift'} ({localRecoveryDraft.slug ? `/g/${localRecoveryDraft.slug}` : 'draft'})
+            </p>
+            <p className="text-amber-800/80 dark:text-amber-300/80">
+              Restore your previous card content from this browser so you can save or publish it safely to the database.
+            </p>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={handleRestoreLocalDraft}
+              className="px-3.5 py-1.5 rounded-xl bg-platform-btnBg text-platform-btnText text-xs font-medium cursor-pointer"
+            >
+              Restore Saved Draft
+            </button>
+            <button
+              type="button"
+              onClick={() => setLocalRecoveryDraft(null)}
+              className="px-3 py-1.5 rounded-xl border border-amber-400/50 text-xs text-amber-900 dark:text-amber-200 cursor-pointer"
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
       {/* Header Bar */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-platform-border">
         <div>

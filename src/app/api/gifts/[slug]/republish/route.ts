@@ -3,6 +3,7 @@ import { MOCK_GIFTS } from '@/lib/mock-data';
 import { createAdminClient } from '@/lib/supabase/admin';
 import { requireGiftOwnership } from '@/lib/gifts/access-control';
 import { isValidUuid } from '@/lib/security/path-and-url';
+import { buildSchemaFilteredPayload, runSchemaResilientGiftMutation } from '@/lib/gifts/db-write';
 
 export async function POST(
   request: NextRequest,
@@ -45,25 +46,28 @@ export async function POST(
     // 2. Persist to Supabase database if connected
     try {
       const supabaseAdmin = createAdminClient();
-      let updateQuery = supabaseAdmin
-        .from('gifts')
-        .update({
-          status: 'published',
-          moderation_status: 'active',
-          expiry_enabled: Boolean(expiry_enabled),
-          expires_at: expiry_enabled ? expires_at : null,
-          expiry_timezone,
-          expiry_heading: gift.expiry_heading || null,
-          expiry_message: gift.expiry_message || null,
-          republished_at: nowIso,
-          updated_at: nowIso,
-        })
-        .eq('id', gift.id);
+      const republishPayload = {
+        status: 'published',
+        moderation_status: 'active',
+        expiry_enabled: Boolean(expiry_enabled),
+        expires_at: expiry_enabled ? expires_at : null,
+        expiry_timezone,
+        expiry_heading: gift.expiry_heading || null,
+        expiry_message: gift.expiry_message || null,
+        republished_at: nowIso,
+        updated_at: nowIso,
+      };
+      await runSchemaResilientGiftMutation(async (stripped) => {
+        let updateQuery = supabaseAdmin
+          .from('gifts')
+          .update(buildSchemaFilteredPayload(republishPayload, stripped))
+          .eq('id', gift.id);
 
-      if (!ownership.user.isDeveloper) {
-        updateQuery = updateQuery.eq('owner_id', ownership.user.userId);
-      }
-      await updateQuery;
+        if (!ownership.user.isDeveloper) {
+          updateQuery = updateQuery.eq('owner_id', ownership.user.userId);
+        }
+        return await updateQuery;
+      });
 
       // Audit Log Entry
       await supabaseAdmin.from('developer_audit_logs').insert({

@@ -4554,7 +4554,7 @@ test('Developer console gifts page displays 4 overview counters, filter tabs, so
 
   // Verify Music indicator & Live link
   assert.strictEqual(
-    devPageCode.includes('music_title') && devPageCode.includes('/gift/${gift.slug}'),
+    devPageCode.includes('music_title') && devPageCode.includes('/g/${gift.slug}'),
     true,
     'Developer gifts page must display music track indicator and direct live gift link'
   );
@@ -5494,6 +5494,75 @@ test('Middleware enforces CSRF origin checks, CORS allowlist, and HSTS; routes p
   const longCss = `linear-gradient(${'10deg '.repeat(5000)}!`;
   assert.strictEqual(sanitizeCssColor(longCss, '#FAF8F5'), '#FAF8F5');
   assert.ok(Date.now() - start < 25, 'ReDoS guard must reject oversized style tokens immediately');
+});
+
+// -------------------------------------------------------------
+// 60. SCHEMA-RESILIENT GIFT PUBLISHING & CANONICAL /g/[slug] ROUTING TESTS
+// -------------------------------------------------------------
+console.log('\n--- 60. Schema-Resilient Gift Publishing & Canonical /g/[slug] Routing Tests ---');
+
+import {
+  buildSchemaFilteredPayload,
+  runSchemaResilientGiftMutation,
+} from '../src/lib/gifts/db-write.ts';
+
+await asyncTest('runSchemaResilientGiftMutation strips unmigrated PGRST204 columns cleanly without silent loss', async () => {
+  const basePayload = {
+    id: 'test-id',
+    slug: 'tannu',
+    password_version: 1,
+    theme_config: { password_version: 1 },
+  };
+  let attempts = 0;
+  const result = await runSchemaResilientGiftMutation(async (stripped) => {
+    attempts++;
+    const filtered = buildSchemaFilteredPayload(basePayload, stripped);
+    if ('password_version' in filtered) {
+      return {
+        data: null,
+        error: {
+          code: 'PGRST204',
+          message: "Could not find the 'password_version' column of 'gifts' in the schema cache",
+        },
+      };
+    }
+    return { data: { id: filtered.id, slug: filtered.slug }, error: null };
+  });
+
+  assert.strictEqual(attempts, 2);
+  assert.strictEqual(result.error, null);
+  assert.deepStrictEqual(result.strippedColumns, ['password_version']);
+  assert.strictEqual(result.data?.slug, 'tannu');
+});
+
+test('Recipient /g/[slug] page forces dynamic lookup, canonical slug links are used, and DB failures fail closed', () => {
+  const giftPageCode = fs.readFileSync('src/app/g/[slug]/page.tsx', 'utf8');
+  const fetchGiftCode = fs.readFileSync('src/lib/gifts/fetch-gift.ts', 'utf8');
+  const giftsApiCode = fs.readFileSync('src/app/api/gifts/route.ts', 'utf8');
+  const devGiftsApiCode = fs.readFileSync('src/app/api/developer/gifts/route.ts', 'utf8');
+
+  assert.strictEqual(
+    giftPageCode.includes("export const dynamic = 'force-dynamic'") &&
+    giftPageCode.includes('export const revalidate = 0'),
+    true,
+    '/g/[slug] must disable static 404 caching via force-dynamic'
+  );
+  assert.strictEqual(
+    fetchGiftCode.includes('decodeURIComponent') && fetchGiftCode.includes('.toLowerCase()'),
+    true,
+    'getGiftWithChildCollections must normalize slug lookups safely'
+  );
+  assert.strictEqual(
+    giftsApiCode.includes('runSchemaResilientGiftMutation') &&
+    giftsApiCode.includes('Failed to save your gift to the database.'),
+    true,
+    'POST /api/gifts must retry missing schema columns and fail closed (HTTP 500) on real DB errors'
+  );
+  assert.strictEqual(
+    devGiftsApiCode.includes('/g/${g.slug}') && !devGiftsApiCode.includes('/gift/${g.slug}'),
+    true,
+    'Developer API must link to canonical /g/<slug> route'
+  );
 });
 
 console.log(`\n==============================================`);

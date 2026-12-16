@@ -12,6 +12,7 @@ import {
   resolveSafePublicFilePath,
 } from '@/lib/security/path-and-url';
 import { resolveIsolatedStorageFilePath } from '@/lib/security/isolated-storage.mjs';
+import { buildSchemaFilteredPayload, runSchemaResilientGiftMutation } from '@/lib/gifts/db-write';
 import { Gift } from '@/types/gift';
 
 export async function POST(
@@ -220,7 +221,7 @@ export async function POST(
     try {
       const supabaseAdmin = createAdminClient();
       const validOwnerUuid = isValidUuid(ownership.user.userId) ? ownership.user.userId : null;
-      await supabaseAdmin.from('gifts').insert({
+      const duplicateInsertPayload = {
         id: duplicatedGift.id,
         owner_id: validOwnerUuid,
         recipient_name: duplicatedGift.recipient_name,
@@ -264,7 +265,12 @@ export async function POST(
         closing_message: duplicatedGift.closing_message || null,
         music_url: duplicatedGift.music_url || null,
         music_title: duplicatedGift.music_title || null,
-      });
+      };
+      await runSchemaResilientGiftMutation(async (stripped) =>
+        await supabaseAdmin
+          .from('gifts')
+          .insert(buildSchemaFilteredPayload(duplicateInsertPayload, stripped))
+      );
 
       // Audit Log
       await supabaseAdmin.from('developer_audit_logs').insert({

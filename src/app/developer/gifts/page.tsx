@@ -614,7 +614,7 @@ export default function DeveloperGiftsPage() {
                         <div className="flex items-center justify-end gap-1.5">
                           {/* Live Recipient Link (New Tab) */}
                           <a
-                            href={`/gift/${gift.slug}`}
+                            href={`/g/${gift.slug}`}
                             target="_blank"
                             rel="noopener noreferrer"
                             className="p-1.5 rounded-lg bg-black/40 text-stone-300 border border-white/10 hover:border-indigo-400 hover:text-indigo-300 transition-all shadow-sm"
@@ -793,7 +793,7 @@ export default function DeveloperGiftsPage() {
                   <div className="flex items-center gap-1.5">
                     {/* Live Recipient Link (New Tab) */}
                     <a
-                      href={`/gift/${gift.slug}`}
+                      href={`/g/${gift.slug}`}
                       target="_blank"
                       rel="noopener noreferrer"
                       className="p-1.5 rounded-lg border border-white/10 hover:border-indigo-400 text-stone-300 hover:text-indigo-300 transition-all shadow-sm"

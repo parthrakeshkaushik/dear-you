@@ -13,6 +13,7 @@ import { sanitizeAssetUrl } from '@/lib/security/html-escape.mjs';
 import { validateImageDataUriServer } from '@/lib/security/file-security.mjs';
 import { validateSlugParam } from '@/lib/security/query-validation';
 import { readBoundedJsonBody, MAX_GIFT_SAVE_JSON_BYTES } from '@/lib/security/request-guards';
+import { buildSchemaFilteredPayload, runSchemaResilientGiftMutation } from '@/lib/gifts/db-write';
 import {
   getPlatformContentLimits,
   countWords,
@@ -727,7 +728,14 @@ export async function POST(request: NextRequest) {
     // Store in memory repository
     MOCK_GIFTS[finalSlug] = savedGift;
 
-    // Persist to Supabase Database
+    // Persist to Supabase Database (schema-resilient + fail-closed on real write errors)
+    const isSupabaseConfigured = Boolean(
+      process.env.NEXT_PUBLIC_SUPABASE_URL &&
+        process.env.SUPABASE_SERVICE_ROLE_KEY &&
+        !process.env.NEXT_PUBLIC_SUPABASE_URL.includes('placeholder') &&
+        !process.env.SUPABASE_SERVICE_ROLE_KEY.includes('placeholder')
+    );
+
     try {
       const payload: Record<string, any> = {
         id: finalId,
@@ -777,47 +785,74 @@ export async function POST(request: NextRequest) {
         }
       }
 
-      if (isExistingInDb) {
-        let updateQuery = supabaseAdmin
+      const mutationResult = await runSchemaResilientGiftMutation(async (stripped) => {
+        const filteredPayload = buildSchemaFilteredPayload(payload, stripped);
+        if (isExistingInDb) {
+          let updateQuery = supabaseAdmin
+            .from('gifts')
+            .update(filteredPayload)
+            .eq('id', finalId);
+
+          if (!authUser.isDeveloper) {
+            updateQuery = updateQuery.eq('owner_id', preservedDbOwnerId || userId);
+          }
+
+          return await updateQuery.select('id, slug, status').maybeSingle();
+        }
+        return await supabaseAdmin
           .from('gifts')
-          .update(payload)
-          .eq('id', finalId);
+          .insert(filteredPayload)
+          .select('id, slug, status')
+          .maybeSingle();
+      });
 
-        if (!authUser.isDeveloper) {
-          updateQuery = updateQuery.eq('owner_id', preservedDbOwnerId || userId);
+      if (mutationResult.error) {
+        const dbError = mutationResult.error;
+        if (dbError.code === '23505') {
+          if (!existingGift) delete MOCK_GIFTS[finalSlug];
+          return NextResponse.json(
+            { error: 'This custom URL slug is already taken. Please choose a different URL slug.' },
+            { status: 409 }
+          );
         }
 
-        const { error: updateError } = await updateQuery;
+        // Allow synthetic non-auth.users UUID fixtures in local non-Vercel test runs only
+        const isLocalMockFk =
+          process.env.VERCEL !== '1' &&
+          dbError.code === '23503' &&
+          String(dbError.message || '').includes('gifts_owner_id_fkey');
 
-        if (updateError) {
-          if (updateError.code === '23505') {
-            return NextResponse.json(
-              { error: 'This custom URL slug is already taken. Please choose a different URL slug.' },
-              { status: 409 }
-            );
-          }
-          console.warn('Database update error:', updateError.message);
-        }
-      } else {
-        const { error: insertError } = await supabaseAdmin.from('gifts').insert(payload);
-        if (insertError) {
-          if (insertError.code === '23505') {
-            return NextResponse.json(
-              { error: 'This custom URL slug is already taken. Please choose a different URL slug.' },
-              { status: 409 }
-            );
-          }
-          console.warn('Database insert error:', insertError.message);
+        if (!isLocalMockFk && isSupabaseConfigured) {
+          console.error('Critical DB gift save error:', dbError.message);
+          if (!existingGift) delete MOCK_GIFTS[finalSlug];
+          return NextResponse.json(
+            {
+              success: false,
+              error: 'Failed to save your gift to the database. Please try again.',
+            },
+            { status: 500 }
+          );
         }
       }
     } catch (dbErr: any) {
       if (dbErr?.code === '23505') {
+        if (!existingGift) delete MOCK_GIFTS[finalSlug];
         return NextResponse.json(
           { error: 'This custom URL slug is already taken. Please choose a different URL slug.' },
           { status: 409 }
         );
       }
-      console.warn('Database save note:', dbErr);
+      console.error('Database save exception:', dbErr?.message || dbErr);
+      if (isSupabaseConfigured && process.env.VERCEL === '1') {
+        if (!existingGift) delete MOCK_GIFTS[finalSlug];
+        return NextResponse.json(
+          {
+            success: false,
+            error: 'Unable to persist gift to database. Please try again.',
+          },
+          { status: 500 }
+        );
+      }
     }
 
     return NextResponse.json({

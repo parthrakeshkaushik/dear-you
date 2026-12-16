@@ -106,7 +106,7 @@ export async function GET(request: NextRequest) {
         music_type: g.music_source || (g.music_url ? 'library' : 'none'),
         music_title: g.music_title || 'None',
         views_count: typeof g.download_count === 'number' ? g.download_count : 0,
-        url: `/gift/${g.slug}`,
+        url: `/g/${g.slug}`,
         // Safeguard sensitive hashes from list views
         password_hash: undefined,
       };
