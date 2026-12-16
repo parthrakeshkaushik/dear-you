@@ -186,7 +186,7 @@ export function PasswordGate({
           </div>
         )}
 
-        {/* Creator's Password Hint Display (Non-Demo Cards) */}
+        {/* Creator's Password Hint Display (Only rendered when non-empty hint exists) */}
         {!isDemo && passwordHint && passwordHint.trim().length > 0 && (
           <motion.div
             initial={{ opacity: 0, y: 6 }}
@@ -200,13 +200,6 @@ export function PasswordGate({
               &ldquo;{passwordHint.trim()}&rdquo;
             </p>
           </motion.div>
-        )}
-
-        {/* Friendly guidance when no hint was left */}
-        {!isDemo && (!passwordHint || passwordHint.trim().length === 0) && (
-          <div className="mt-4 p-3 rounded-2xl bg-black/5 dark:bg-white/5 border border-[var(--theme-border)] text-[11px] text-[var(--theme-muted)] text-center leading-relaxed">
-            No password hint was left for this gift — you can ask the person who sent this to you for a clue!
-          </div>
         )}
 
         {/* Form */}

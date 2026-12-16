@@ -10,12 +10,14 @@ import { ThemeId, CustomThemeConfig } from '@/types/theme';
 interface RecipientUnavailableScreenProps {
   themeId?: ThemeId;
   customConfig?: CustomThemeConfig;
+  heading?: string;
   customMessage?: string;
 }
 
 export function RecipientUnavailableScreen({
   themeId = 'dreamy',
   customConfig,
+  heading,
   customMessage,
 }: RecipientUnavailableScreenProps) {
   return (
@@ -64,7 +66,7 @@ export function RecipientUnavailableScreen({
 
             {/* Heading */}
             <h1 className="font-serif text-2xl sm:text-3xl font-normal text-[var(--theme-text)] leading-snug">
-              This gift is currently unavailable
+              {heading || 'This gift is currently unavailable'}
             </h1>
 
             {/* Polite, dignified explanation without leaking internal moderation notes */}

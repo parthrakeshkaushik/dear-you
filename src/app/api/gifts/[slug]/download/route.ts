@@ -8,6 +8,7 @@ import { generateOfflineCardHtml } from '@/lib/download/generate-offline-card';
 import { createAdminClient } from '@/lib/supabase/admin';
 import { unpackDatabaseGift } from '@/lib/gifts/access-control';
 import { isCreatorSuspended } from '@/lib/gifts/creator-status';
+import { evaluateRecipientGiftAccess } from '@/lib/gifts/recipient-access';
 import {
   resolveSafePublicFilePath,
   isSafeCustomStoragePath,
@@ -236,33 +237,20 @@ async function handleGiftDownload(
       return NextResponse.json({ error: 'Gift not found' }, { status: 404 });
     }
 
-    // 2. Check Moderation & Soft-Deletion
-    if (gift.moderation_status === 'deleted' || (gift as any).deleted_at) {
-      return NextResponse.json({ error: 'Gift not found' }, { status: 404 });
-    }
-
-    if (
-      gift.moderation_status === 'paused' ||
-      gift.moderation_status === 'unpublished' ||
-      gift.status !== 'published'
-    ) {
+    // 2. Evaluate Moderation, Deletion, Creator Suspension, and Status
+    const creatorSuspended = await isCreatorSuspended(gift.owner_id);
+    const accessEval = evaluateRecipientGiftAccess(gift, creatorSuspended);
+    if (!accessEval.allowed) {
+      if (accessEval.httpStatus === 404) {
+        return NextResponse.json({ error: 'Gift not found' }, { status: 404 });
+      }
       return NextResponse.json(
         {
-          error: 'This gift is currently unavailable for download.',
+          error: accessEval.message,
+          unavailableReason: accessEval.reason,
           isUnavailable: true,
         },
-        { status: 423 }
-      );
-    }
-
-    // 3. Check Creator Status (against Supabase admin_users and MOCK_USERS)
-    if (await isCreatorSuspended(gift.owner_id)) {
-      return NextResponse.json(
-        {
-          error: 'This gift is currently unavailable.',
-          isUnavailable: true,
-        },
-        { status: 423 }
+        { status: accessEval.httpStatus }
       );
     }
 

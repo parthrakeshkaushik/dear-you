@@ -140,6 +140,12 @@ function GiftBuilderInner() {
 
   // Draft persistence & autosave state
   const [draftId, setDraftId] = useState<string | null>(draftIdParam);
+  const [giftStatus, setGiftStatus] = useState<'draft' | 'published'>('draft');
+  const giftStatusRef = useRef<'draft' | 'published'>('draft');
+  const updateGiftStatus = useCallback((nextStatus: 'draft' | 'published') => {
+    giftStatusRef.current = nextStatus;
+    setGiftStatus(nextStatus);
+  }, []);
   const [saveStatus, setSaveStatus] = useState<'saved' | 'saving' | 'unsaved' | 'error'>('saved');
   const [lastSavedTime, setLastSavedTime] = useState<string | null>(null);
   const [localRecoveryDraft, setLocalRecoveryDraft] = useState<any | null>(null);
@@ -328,6 +334,7 @@ function GiftBuilderInner() {
 
   // Page 6: Password & Access
   const [password, setPassword] = useState('ananya2026');
+  const [hasExistingPassword, setHasExistingPassword] = useState(false);
   const [passwordHint, setPasswordHint] = useState('Our favourite rooftop cafe');
 
   // Top-Level Three-Experience Builder State
@@ -389,6 +396,11 @@ function GiftBuilderInner() {
   }, []);
 
   const handleStartFresh = () => {
+    setDraftId(null);
+    updateGiftStatus('draft');
+    setHasExistingPassword(false);
+    setIsPublishedSuccess(false);
+    setPublishedSlug(null);
     setRecipientName('');
     setTitle('');
     setSlug('');
@@ -602,7 +614,7 @@ function GiftBuilderInner() {
     theme_config: combinedThemeConfig,
     password_page_config: passwordPageConfig,
     expiry_page_config: expiryPageConfig,
-    status: 'draft',
+    status: giftStatus,
     introduction,
     welcome_heading: welcomeHeading,
     welcome_message: welcomeMessage,
@@ -753,22 +765,36 @@ function GiftBuilderInner() {
             if (g.music_title) setMusicTitle(g.music_title);
 
             setDraftId(g.id);
+            updateGiftStatus(g.status === 'published' ? 'published' : 'draft');
+            // Do not overwrite the existing password with sample default text when editing a card
+            setHasExistingPassword(Boolean((g as any).has_password ?? true));
+            setPassword('');
+            if (g.status === 'published') {
+              setPublishedSlug(g.slug || '');
+            }
             setSaveStatus('saved');
           }
         }
       } catch (err) {
         console.warn('Failed to load existing draft:', err);
       } finally {
-        isInitialLoadRef.current = false;
+        setTimeout(() => {
+          isInitialLoadRef.current = false;
+        }, 50);
       }
     }
 
     loadExistingDraft();
   }, [draftIdParam]);
 
-  // Robust Server-Side Draft Save Function
+  // Robust Server-Side Draft / Published Save Function
   const saveDraft = useCallback(
-    async (customStatus: 'draft' | 'published' = 'draft') => {
+    async (
+      customStatus?: 'draft' | 'published',
+      options?: { isAutosave?: boolean }
+    ) => {
+      const targetStatus: 'draft' | 'published' =
+        customStatus || giftStatusRef.current || 'draft';
       setSaveStatus('saving');
       try {
         const currentPasswordPageConfig: PasswordPageConfig = {
@@ -816,8 +842,9 @@ function GiftBuilderInner() {
           gift_box_message: giftBoxMessage,
           scratch_card_hidden_text: scratchCardHiddenText,
           closing_message: closingMessage,
-          password,
-          password_hint: passwordHint,
+          ...(password.trim() ? { password: password.trim() } : {}),
+          has_password: Boolean(password.trim() || hasExistingPassword),
+          password_hint: passwordHint.trim(),
           expiry_enabled: expiryEnabled,
           expires_at: expiryEnabled ? `${expiryDate}T${expiryTime}:00Z` : null,
           expiry_timezone: expiryTimezone,
@@ -858,7 +885,8 @@ function GiftBuilderInner() {
             wish_text: w,
             display_order: idx + 1,
           })),
-          status: customStatus,
+          status: targetStatus,
+          is_autosave: Boolean(options?.isAutosave),
         };
 
         // Emergency local snapshot backup
@@ -875,6 +903,20 @@ function GiftBuilderInner() {
         const data = await res.json();
         if (res.ok && data.success) {
           if (data.draft_id) setDraftId(data.draft_id);
+          if (password.trim()) setHasExistingPassword(true);
+          const confirmedStatus =
+            data.gift?.status === 'published' ? 'published' : targetStatus;
+          updateGiftStatus(confirmedStatus);
+          try {
+            localStorage.setItem(
+              'dearyou_draft_recovery',
+              JSON.stringify({
+                ...payload,
+                draft_id: data.draft_id || payload.draft_id,
+                status: confirmedStatus,
+              })
+            );
+          } catch {}
           setSaveStatus('saved');
           setLastSavedTime(
             new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
@@ -907,6 +949,7 @@ function GiftBuilderInner() {
       scratchCardHiddenText,
       closingMessage,
       password,
+      hasExistingPassword,
       passwordHint,
       expiryEnabled,
       expiryDate,
@@ -945,10 +988,11 @@ function GiftBuilderInner() {
       loopEnabled,
       musicUrl,
       musicTitle,
+      updateGiftStatus,
     ]
   );
 
-  // Debounced Autosave (1200ms) on user edits
+  // Debounced Autosave (1200ms) on user edits (preserves active published status)
   useEffect(() => {
     if (isInitialLoadRef.current) return;
     setSaveStatus('unsaved');
@@ -958,7 +1002,7 @@ function GiftBuilderInner() {
     }
 
     autosaveTimerRef.current = setTimeout(() => {
-      saveDraft('draft');
+      saveDraft(giftStatusRef.current, { isAutosave: true });
     }, 1200);
 
     return () => {
@@ -1060,7 +1104,7 @@ function GiftBuilderInner() {
   }, [slug, draftId]);
 
   const handlePublish = async () => {
-    if (!recipientName.trim() || !title.trim() || !password.trim()) {
+    if (!recipientName.trim() || !title.trim() || (!password.trim() && !hasExistingPassword)) {
       setPublishError('Please ensure Recipient Name, Card Title, and Password are provided.');
       return;
     }
@@ -1091,6 +1135,11 @@ function GiftBuilderInner() {
       return;
     }
 
+    if (autosaveTimerRef.current) {
+      clearTimeout(autosaveTimerRef.current);
+      autosaveTimerRef.current = null;
+    }
+
     setIsPublishing(true);
     setPublishError(null);
 
@@ -1099,6 +1148,8 @@ function GiftBuilderInner() {
       if (!res.success) {
         setPublishError(res.error || 'Failed to publish card.');
       } else {
+        if (password.trim()) setHasExistingPassword(true);
+        updateGiftStatus('published');
         setPublishedSlug(res.data.gift.slug);
         setIsPublishedSuccess(true);
       }
@@ -1203,7 +1254,17 @@ function GiftBuilderInner() {
   const handleRestoreLocalDraft = () => {
     const g = localRecoveryDraft;
     if (!g) return;
+    if (autosaveTimerRef.current) {
+      clearTimeout(autosaveTimerRef.current);
+      autosaveTimerRef.current = null;
+    }
     isInitialLoadRef.current = true;
+    if (g.draft_id || g.id) setDraftId(g.draft_id || g.id);
+    updateGiftStatus(g.status === 'published' ? 'published' : 'draft');
+    if (g.has_password || g.draft_id || g.id) {
+      setHasExistingPassword(Boolean(g.has_password ?? true));
+      setPassword('');
+    }
     if (g.recipient_name) setRecipientName(g.recipient_name);
     if (g.title) setTitle(g.title);
     if (g.slug) setSlug(g.slug);
@@ -1225,7 +1286,7 @@ function GiftBuilderInner() {
     if (Array.isArray(g.letters)) setLetters(g.letters);
     if (Array.isArray(g.wishes)) setWishes(g.wishes.map((w: any) => (typeof w === 'string' ? w : w.wish_text)));
     if (g.closing_message !== undefined) setClosingMessage(g.closing_message);
-    if (g.password_hint !== undefined) setPasswordHint(g.password_hint);
+    if (g.password_hint !== undefined) setPasswordHint(g.password_hint || '');
     setExpiryEnabled(Boolean(g.expiry_enabled));
     if (g.music_source !== undefined) setMusicSource(g.music_source);
     if (g.music_enabled !== undefined) setMusicEnabled(g.music_enabled);
@@ -1315,7 +1376,7 @@ function GiftBuilderInner() {
             {saveStatus === 'error' && (
               <button
                 type="button"
-                onClick={() => saveDraft('draft')}
+                onClick={() => saveDraft()}
                 className="text-rose-600 dark:text-rose-400 font-medium underline cursor-pointer"
               >
                 Save failed — Retry
@@ -1333,14 +1394,14 @@ function GiftBuilderInner() {
             <span>Start Fresh</span>
           </button>
 
-          {/* Desktop Manual Save Draft Button */}
+          {/* Desktop Manual Save Button */}
           <button
             type="button"
-            onClick={() => saveDraft('draft')}
+            onClick={() => saveDraft()}
             disabled={saveStatus === 'saving'}
             className="hidden sm:inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-platform-border text-xs font-medium text-platform-text hover:bg-platform-hover transition-colors cursor-pointer"
           >
-            <span>Save Draft</span>
+            <span>{giftStatus === 'published' ? 'Save Changes' : 'Save Draft'}</span>
           </button>
 
           <PlatformThemeToggle variant="compact" />
@@ -2532,20 +2593,28 @@ function GiftBuilderInner() {
                   <div>
                     <label className="block text-xs font-semibold text-platform-text mb-1.5 flex items-center gap-1.5">
                       <Lock className="w-3.5 h-3.5 text-platform-violet" />
-                      <span>Recipient Access Password *</span>
+                      <span>
+                        {hasExistingPassword
+                          ? 'Recipient Access Password (Already Set — Optional to Change)'
+                          : 'Recipient Access Password *'}
+                      </span>
                     </label>
                     <input
                       type="text"
                       value={password}
                       onChange={(e) => setPassword(e.target.value)}
-                      placeholder="e.g. ananya2026"
-                      className="w-full px-4 py-3 rounded-xl border border-black/10 text-xs sm:text-sm font-mono focus:ring-2 focus:ring-platform-violet/40 focus:outline-none"
+                      placeholder={
+                        hasExistingPassword
+                          ? 'Leave blank to keep current password, or type a new one'
+                          : 'e.g. ananya2026'
+                      }
+                      className="w-full px-4 py-3 rounded-xl border border-platform-inputBorder text-xs sm:text-sm font-mono bg-platform-inputBg text-platform-text focus:ring-2 focus:ring-platform-violet/40 focus:outline-none"
                     />
                   </div>
 
                   <div>
                     <label className="block text-xs font-semibold text-platform-text mb-1.5">
-                      Password Hint (Displayed to Recipient)
+                      Password Hint (Displayed to Recipient — leave blank to hide)
                     </label>
                     <input
                       type="text"
@@ -2592,7 +2661,7 @@ function GiftBuilderInner() {
                         hasAudioUploadError ||
                         !recipientName ||
                         !title ||
-                        !password ||
+                        (!password.trim() && !hasExistingPassword) ||
                         slugStatus === 'checking' ||
                         slugStatus === 'taken' ||
                         slugStatus === 'reserved' ||
@@ -2937,7 +3006,7 @@ function GiftBuilderInner() {
           {saveStatus === 'error' && (
             <button
               type="button"
-              onClick={() => saveDraft('draft')}
+              onClick={() => saveDraft()}
               className="inline-flex items-center gap-1 text-rose-600 dark:text-rose-400 font-medium underline"
             >
               Save failed — Retry
@@ -2949,11 +3018,11 @@ function GiftBuilderInner() {
         <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
-            onClick={() => saveDraft('draft')}
+            onClick={() => saveDraft()}
             disabled={saveStatus === 'saving'}
             className="px-3 py-2 rounded-xl border border-platform-border text-xs font-medium text-platform-text active:scale-95 transition-all bg-platform-cardSubtle hover:bg-platform-hover shadow-2xs cursor-pointer"
           >
-            Save Draft
+            {giftStatus === 'published' ? 'Save Changes' : 'Save Draft'}
           </button>
 
           <button

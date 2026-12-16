@@ -217,7 +217,7 @@ export default function AdminGiftsManagementPage() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           new_password: newPasswordInput.trim(),
-          password_hint: newPasswordHintInput.trim() || undefined,
+          password_hint: newPasswordHintInput.trim(),
         }),
       });
 
@@ -249,20 +249,43 @@ export default function AdminGiftsManagementPage() {
     }
   };
 
-  const handleTogglePublish = (id: string) => {
-    setGifts(
-      gifts.map((g) => {
-        if (g.id === id) {
-          const nextStatus = g.status === 'published' ? 'draft' : 'published';
-          return {
-            ...g,
-            status: nextStatus,
-            updated_at: new Date().toISOString(),
-          };
-        }
-        return g;
-      })
-    );
+  const handleTogglePublish = async (id: string) => {
+    const target = gifts.find((g) => g.id === id);
+    if (!target) return;
+    const nextStatus = target.status === 'published' ? 'draft' : 'published';
+
+    try {
+      const res = await fetch('/api/gifts', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id, status: nextStatus }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showNotification('error', data.error || 'Failed to update publication status.');
+        return;
+      }
+      setGifts((prev) =>
+        prev.map((g) =>
+          g.id === id
+            ? {
+                ...g,
+                status: nextStatus,
+                published_at: data.gift?.published_at ?? g.published_at,
+                updated_at: data.gift?.updated_at || new Date().toISOString(),
+              }
+            : g
+        )
+      );
+      showNotification(
+        'success',
+        nextStatus === 'published'
+          ? 'Gift published and live for recipients!'
+          : 'Gift moved to draft.'
+      );
+    } catch {
+      showNotification('error', 'Network error while updating status.');
+    }
   };
 
   const openRenameModal = (gift: GiftType) => {

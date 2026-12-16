@@ -6,6 +6,7 @@ import { MOCK_GIFTS } from '@/lib/mock-data';
 import { createAdminClient } from '@/lib/supabase/admin';
 import { unpackDatabaseGift } from '@/lib/gifts/access-control';
 import { isCreatorSuspended } from '@/lib/gifts/creator-status';
+import { evaluateRecipientGiftAccess } from '@/lib/gifts/recipient-access';
 
 export async function GET(
   request: NextRequest,
@@ -13,63 +14,50 @@ export async function GET(
 ) {
   try {
     const { slug } = params;
-    let gift = MOCK_GIFTS[slug];
+    let gift = null;
 
-    if (!gift) {
-      try {
-        const supabaseAdmin = createAdminClient();
-        const { data: dbGift } = await supabaseAdmin
-          .from('gifts')
-          .select('*')
-          .eq('slug', slug)
-          .maybeSingle();
+    try {
+      const supabaseAdmin = createAdminClient();
+      const { data: dbGift } = await supabaseAdmin
+        .from('gifts')
+        .select('*')
+        .eq('slug', slug)
+        .maybeSingle();
 
-        if (dbGift) {
-          gift = unpackDatabaseGift(dbGift);
-          MOCK_GIFTS[slug] = gift;
-        }
-      } catch (dbErr) {
-        console.warn('Content gift db fallback note:', dbErr);
+      if (dbGift) {
+        gift = unpackDatabaseGift(dbGift);
+        MOCK_GIFTS[slug] = gift;
       }
+    } catch (dbErr) {
+      console.warn('Content gift db lookup note:', dbErr);
+    }
+
+    if (!gift) {
+      gift = MOCK_GIFTS[slug];
     }
 
     if (!gift) {
       return NextResponse.json({ error: 'Gift not found' }, { status: 404 });
     }
 
-    // 1. Check Moderation & Deletion Status
-    if (gift.moderation_status === 'deleted' || gift.deleted_at) {
-      return NextResponse.json({ error: 'Gift not found' }, { status: 404 });
-    }
+    // 1. Evaluate deletion, moderation, creator suspension, and explicit draft/archived/published state
+    const creatorSuspended = await isCreatorSuspended(gift.owner_id);
+    const accessEval = evaluateRecipientGiftAccess(gift, creatorSuspended);
 
-    if (
-      gift.moderation_status === 'paused' ||
-      gift.moderation_status === 'unpublished' ||
-      gift.status !== 'published'
-    ) {
+    if (!accessEval.allowed) {
+      if (accessEval.httpStatus === 404) {
+        return NextResponse.json({ error: 'Gift not found' }, { status: 404 });
+      }
       return NextResponse.json(
         {
           isUnavailable: true,
-          message:
-            'This gift is currently unavailable. Please contact the person who shared this gift with you.',
+          unavailableReason: accessEval.reason,
+          heading: accessEval.heading,
+          message: accessEval.message,
           selected_theme: gift.selected_theme,
           theme_config: gift.theme_config,
         },
-        { status: 423 }
-      );
-    }
-
-    // 2. Check Creator Account Status (against Supabase admin_users and MOCK_USERS)
-    if (await isCreatorSuspended(gift.owner_id)) {
-      return NextResponse.json(
-        {
-          isUnavailable: true,
-          message:
-            'This gift is currently unavailable. Please contact the person who shared this gift with you.',
-          selected_theme: gift.selected_theme,
-          theme_config: gift.theme_config,
-        },
-        { status: 423 }
+        { status: accessEval.httpStatus }
       );
     }
 
@@ -117,6 +105,11 @@ export async function GET(
     }
 
     const isDemo = gift.is_demo === true || slug === 'demo' || slug === 'demo-gift';
+    const configuredHint = isDemo
+      ? 'special'
+      : typeof gift.password_hint === 'string' && gift.password_hint.trim().length > 0
+      ? gift.password_hint.trim()
+      : undefined;
 
     if (!hasAccess && !isAuthorizedPreview && !isDemo) {
       const response = NextResponse.json(
@@ -127,7 +120,7 @@ export async function GET(
           requiresPassword: true,
           passwordRevoked: isPasswordRevoked,
           isDemo,
-          hint: isDemo ? 'special' : undefined,
+          hint: configuredHint,
         },
         { status: 401 }
       );
@@ -140,15 +133,9 @@ export async function GET(
       return response;
     }
 
-    // Strip password hash from public delivery
+    // Strip password hash from public delivery; return configured hint only if set
     const { password_hash, ...safeGiftData } = gift;
-
-    // Secure password hint policy: Only the designated demo card exposes a hint ("special")
-    if (!isDemo) {
-      safeGiftData.password_hint = undefined;
-    } else {
-      safeGiftData.password_hint = 'special';
-    }
+    safeGiftData.password_hint = configuredHint;
 
     return NextResponse.json({
       success: true,

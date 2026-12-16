@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { verifyRecipientToken, getRecipientCookieName } from '@/lib/auth/recipient-session';
 import { unpackDatabaseGift } from '@/lib/gifts/access-control';
 import { isCreatorSuspended } from '@/lib/gifts/creator-status';
+import { evaluateRecipientGiftAccess } from '@/lib/gifts/recipient-access';
 import { createAdminClient } from '@/lib/supabase/admin';
 import { MOCK_GIFTS } from '@/lib/mock-data';
 
@@ -22,35 +23,39 @@ export async function GET(
       return NextResponse.json({ valid: true });
     }
 
-    let gift = MOCK_GIFTS[slug];
+    let gift = null;
+    try {
+      const supabaseAdmin = createAdminClient();
+      const { data: dbGift } = await supabaseAdmin
+        .from('gifts')
+        .select('id, owner_id, slug, status, published_at, moderation_status, deleted_at, theme_config')
+        .eq('slug', slug)
+        .maybeSingle();
+
+      if (dbGift) {
+        gift = unpackDatabaseGift(dbGift);
+      }
+    } catch {}
+
     if (!gift) {
-      try {
-        const supabaseAdmin = createAdminClient();
-        const { data: dbGift } = await supabaseAdmin
-          .from('gifts')
-          .select('id, owner_id, slug, status, moderation_status, deleted_at, theme_config')
-          .eq('slug', slug)
-          .maybeSingle();
-
-        if (dbGift) {
-          gift = unpackDatabaseGift(dbGift);
-        }
-      } catch {}
+      gift = MOCK_GIFTS[slug];
     }
 
-    if (!gift || gift.moderation_status === 'deleted' || (gift as any).deleted_at) {
-      return NextResponse.json({ error: 'Gift not found' }, { status: 404 });
-    }
+    const creatorSuspended = gift ? await isCreatorSuspended(gift.owner_id) : false;
+    const accessEval = evaluateRecipientGiftAccess(gift, creatorSuspended);
 
-    if (
-      gift.moderation_status === 'paused' ||
-      gift.moderation_status === 'unpublished' ||
-      gift.status !== 'published' ||
-      (await isCreatorSuspended(gift.owner_id))
-    ) {
+    if (!accessEval.allowed) {
+      if (accessEval.httpStatus === 404) {
+        return NextResponse.json({ error: 'Gift not found' }, { status: 404 });
+      }
       return NextResponse.json(
-        { valid: false, isUnavailable: true, error: 'Gift is currently unavailable.' },
-        { status: 423 }
+        {
+          valid: false,
+          isUnavailable: true,
+          unavailableReason: accessEval.reason,
+          error: accessEval.message,
+        },
+        { status: accessEval.httpStatus }
       );
     }
 

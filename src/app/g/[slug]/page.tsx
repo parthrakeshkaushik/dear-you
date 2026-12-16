@@ -4,6 +4,7 @@ import { cookies } from 'next/headers';
 import type { Metadata } from 'next';
 import { getGiftWithChildCollections } from '@/lib/gifts/fetch-gift';
 import { isCreatorSuspended } from '@/lib/gifts/creator-status';
+import { evaluateRecipientGiftAccess } from '@/lib/gifts/recipient-access';
 import { checkGiftExpiry } from '@/lib/expiry';
 import { verifyRecipientToken, getRecipientCookieName } from '@/lib/auth/recipient-session';
 import { RecipientExperience } from '@/components/recipient/RecipientExperience';
@@ -47,21 +48,20 @@ export default async function RecipientGiftPage({ params }: PageProps) {
     notFound();
   }
 
-  // Check creator status
+  // Check creator & explicit gift status (distinguishes draft, archived, paused, suspended, legacy)
   const creatorSuspended = await isCreatorSuspended(gift.owner_id);
+  const accessEval = evaluateRecipientGiftAccess(gift, creatorSuspended);
 
-  // Check Moderation Status
-  const isModeratedUnavailable =
-    gift.moderation_status === 'paused' ||
-    gift.moderation_status === 'unpublished' ||
-    gift.status !== 'published' ||
-    creatorSuspended;
-
-  if (isModeratedUnavailable) {
+  if (!accessEval.allowed) {
+    if (accessEval.httpStatus === 404) {
+      notFound();
+    }
     return (
       <RecipientUnavailableScreen
         themeId={gift.selected_theme}
         customConfig={gift.theme_config}
+        heading={accessEval.heading}
+        customMessage={accessEval.message}
       />
     );
   }
@@ -106,6 +106,12 @@ export default async function RecipientGiftPage({ params }: PageProps) {
       }
     : undefined;
 
+  const configuredHint = isDemo
+    ? 'special'
+    : typeof gift.password_hint === 'string' && gift.password_hint.trim().length > 0
+    ? gift.password_hint.trim()
+    : undefined;
+
   let clientGift: Gift;
   if (expiry.isExpired) {
     clientGift = {
@@ -139,7 +145,7 @@ export default async function RecipientGiftPage({ params }: PageProps) {
       theme_config: safeThemeConfig,
       status: gift.status,
       is_demo: isDemo,
-      password_hint: isDemo ? 'special' : undefined,
+      password_hint: configuredHint,
       password_page_config: gift.password_page_config,
       expiry_enabled: false,
       expiry_timezone: gift.expiry_timezone || 'Asia/Kolkata',
@@ -152,7 +158,7 @@ export default async function RecipientGiftPage({ params }: PageProps) {
     clientGift = {
       ...gift,
       password_hash: undefined,
-      password_hint: isDemo ? 'special' : undefined,
+      password_hint: configuredHint,
     };
   }
 

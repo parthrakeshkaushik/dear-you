@@ -1331,6 +1331,259 @@ await check('Published gift renders dynamically at /g/[slug] without creator ses
   });
 });
 
+console.log('\n--- 15. Status Differentiation & Autosave Publish Preservation Tests ---');
+
+await check('Autosave on an already-published gift never demotes it to draft, and draft/paused states render distinct messages', async () => {
+  const flowSlug = `status-flow-${Date.now()}`;
+  const createPubRes = await req('/api/gifts', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: userACookie },
+    body: JSON.stringify({
+      recipient_name: 'Status Regression Target',
+      title: 'Autosave Invariant Card',
+      slug: flowSlug,
+      status: 'published',
+      introduction: 'Published intact',
+    }),
+  });
+  assert.strictEqual(createPubRes.status, 200);
+  const { gift: pubGift } = await createPubRes.json();
+  assert.strictEqual(pubGift.status, 'published');
+
+  // Simulate background debounced autosave payload trying to pass status:'draft' with is_autosave:true
+  const autosaveRes = await req('/api/gifts', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: userACookie },
+    body: JSON.stringify({
+      draft_id: pubGift.id,
+      recipient_name: 'Status Regression Target Updated',
+      title: 'Autosave Invariant Card',
+      slug: flowSlug,
+      status: 'draft',
+      is_autosave: true,
+    }),
+  });
+  assert.strictEqual(autosaveRes.status, 200);
+  const { gift: afterAutosave } = await autosaveRes.json();
+  assert.strictEqual(afterAutosave.status, 'published', 'Autosave must never demote a published gift back to draft');
+
+  // Draft card renders draft-specific message on /g/[slug] and HTTP 423 on content API
+  const draftSlug = `draft-msg-${Date.now()}`;
+  const draftCreateRes = await req('/api/gifts', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: userACookie },
+    body: JSON.stringify({
+      recipient_name: 'Draft Target',
+      title: 'Unfinished Keepsake',
+      slug: draftSlug,
+      status: 'draft',
+    }),
+  });
+  assert.strictEqual(draftCreateRes.status, 200);
+  const { gift: draftGift } = await draftCreateRes.json();
+
+  const draftPageRes = await req(`/g/${draftSlug}`);
+  assert.strictEqual(draftPageRes.status, 200);
+  const draftHtml = await draftPageRes.text();
+  assert.ok(draftHtml.includes('This gift is not published yet'), 'Draft gift must render distinct unpublished draft message');
+
+  const draftContentRes = await req(`/api/gifts/${draftSlug}/content`);
+  assert.strictEqual(draftContentRes.status, 423);
+  const draftContentJson = await draftContentRes.json();
+  assert.strictEqual(draftContentJson.unavailableReason, 'draft');
+
+  // Missing slug must return 404
+  const missingPageRes = await req(`/g/nonexistent-gift-${Date.now()}`);
+  assert.strictEqual(missingPageRes.status, 404);
+
+  // Clean up test gifts
+  for (const id of [pubGift.id, draftGift.id]) {
+    await req('/api/gifts', {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json', Cookie: userACookie },
+      body: JSON.stringify({ id, confirm: true }),
+    });
+  }
+});
+
+console.log('\n--- 16. Full Edit, Republish, Media, Hint, Pause/Resume & Moderation Lifecycle ---');
+
+await check('Publish -> Edit (partial/autosave/media) -> Republish -> Hint toggle -> Pause/Resume -> Moderation lock preserves DB state & recipient access', async () => {
+  const lifecycleSlug = `lifecycle-${Date.now()}`;
+
+  // 1. Publish a new gift with password + expiry + music + configured hint
+  const createRes = await req('/api/gifts', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: userACookie },
+    body: JSON.stringify({
+      recipient_name: 'Lifecycle Recipient',
+      title: 'Original Lifecycle Card',
+      slug: lifecycleSlug,
+      status: 'published',
+      password: 'secret-word-123',
+      password_hint: 'Our favorite sunset beach',
+      expiry_enabled: true,
+      expires_at: '2099-01-01T00:00:00.000Z',
+      music_enabled: true,
+      music_source: 'library',
+      library_track_id: 'lib-gentle-moments',
+      memories: [
+        {
+          id: 'm-1',
+          image_path: 'https://images.unsplash.com/photo-1517457373958-b7bdd4587205?w=400',
+          caption: 'First memory',
+          display_order: 1,
+        },
+      ],
+    }),
+  });
+  assert.strictEqual(createRes.status, 200);
+  const { gift: created } = await createRes.json();
+  const giftId = created.id;
+  assert.strictEqual(created.status, 'published');
+  assert.strictEqual(created.password_hint, 'Our favorite sunset beach');
+
+  // Hint appears on public /g/[slug] when configured, and no empty-hint box appears
+  const pageWithHintRes = await req(`/g/${lifecycleSlug}`);
+  assert.strictEqual(pageWithHintRes.status, 200);
+  const pageWithHintHtml = await pageWithHintRes.text();
+  assert.ok(pageWithHintHtml.includes('Our favorite sunset beach'));
+  assert.strictEqual(pageWithHintHtml.includes('No password hint was left'), false);
+
+  // Content API returns configured hint on 401 without password hash
+  const contentHintRes = await req(`/api/gifts/${lifecycleSlug}/content`);
+  assert.strictEqual(contentHintRes.status, 401);
+  const contentHintJson = await contentHintRes.json();
+  assert.strictEqual(contentHintJson.hint, 'Our favorite sunset beach');
+
+  // 2. Edit an existing published gift partially (omitting password & expiry_enabled): must keep ID, slug, expiry, password & published status!
+  const partialEditRes = await req('/api/gifts', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: userACookie },
+    body: JSON.stringify({
+      draft_id: giftId,
+      slug: lifecycleSlug,
+      title: 'Edited Lifecycle Card',
+      memories: [
+        {
+          id: 'm-1',
+          image_path: 'https://images.unsplash.com/photo-1517457373958-b7bdd4587205?w=400',
+          caption: 'First memory updated',
+          display_order: 1,
+        },
+        {
+          id: 'm-2',
+          image_path: 'https://images.unsplash.com/photo-1517457373958-b7bdd4587205?w=500',
+          caption: 'Added memory',
+          display_order: 2,
+        },
+      ],
+      music_source: 'library',
+      library_track_id: 'lib-starlight-waltz',
+    }),
+  });
+  assert.strictEqual(partialEditRes.status, 200);
+  const { gift: edited } = await partialEditRes.json();
+  assert.strictEqual(edited.id, giftId);
+  assert.strictEqual(edited.slug, lifecycleSlug);
+  assert.strictEqual(edited.status, 'published');
+  assert.strictEqual(edited.expiry_enabled, true);
+  assert.strictEqual(edited.has_password, true);
+
+  // 3. Autosave content (status: 'draft', is_autosave: true) must NOT unpublish
+  const autosaveRes = await req('/api/gifts', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: userACookie },
+    body: JSON.stringify({
+      draft_id: giftId,
+      slug: lifecycleSlug,
+      title: 'Autosaved Lifecycle Card',
+      status: 'draft',
+      is_autosave: true,
+    }),
+  });
+  assert.strictEqual(autosaveRes.status, 200);
+  const { gift: autosaved } = await autosaveRes.json();
+  assert.strictEqual(autosaved.status, 'published');
+
+  // 4. Remove password hint (password_hint: '') and republish: hint disappears completely!
+  const removeHintRepubRes = await req('/api/gifts', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: userACookie },
+    body: JSON.stringify({
+      draft_id: giftId,
+      slug: lifecycleSlug,
+      title: 'No Hint Republished Card',
+      password_hint: '',
+      status: 'published',
+    }),
+  });
+  assert.strictEqual(removeHintRepubRes.status, 200);
+  const { gift: noHintGift } = await removeHintRepubRes.json();
+  assert.strictEqual(noHintGift.status, 'published');
+  assert.strictEqual(noHintGift.password_hint, undefined);
+
+  const pageNoHintRes = await req(`/g/${lifecycleSlug}`);
+  assert.strictEqual(pageNoHintRes.status, 200);
+  const pageNoHintHtml = await pageNoHintRes.text();
+  assert.strictEqual(pageNoHintHtml.includes('Our favorite sunset beach'), false);
+  assert.strictEqual(pageNoHintHtml.includes('No password hint was left'), false);
+
+  const contentNoHintRes = await req(`/api/gifts/${lifecycleSlug}/content`);
+  assert.strictEqual(contentNoHintRes.status, 401);
+  const contentNoHintJson = await contentNoHintRes.json();
+  assert.strictEqual(contentNoHintJson.hint, undefined);
+
+  // Existing password remains valid (was not overwritten by partial edits or republish)
+  const unlockRes = await req(`/api/gifts/${lifecycleSlug}/verify-password`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ password: 'secret-word-123' }),
+  });
+  assert.strictEqual(unlockRes.status, 200);
+
+  // 5. Creator intentionally pauses gift -> recipient blocked (423); then resumes -> restored (200)
+  const creatorPauseRes = await req('/api/gifts', {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', Cookie: userACookie },
+    body: JSON.stringify({ id: giftId, moderation_status: 'paused' }),
+  });
+  assert.strictEqual(creatorPauseRes.status, 200);
+  assert.strictEqual((await req(`/api/gifts/${lifecycleSlug}/content`)).status, 423);
+
+  const creatorResumeRes = await req('/api/gifts', {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', Cookie: userACookie },
+    body: JSON.stringify({ id: giftId, moderation_status: 'active' }),
+  });
+  assert.strictEqual(creatorResumeRes.status, 200);
+  const afterResumeContent = await req(`/api/gifts/${lifecycleSlug}/content`);
+  assert.notStrictEqual(afterResumeContent.status, 423);
+
+  // 6. Moderator unpublishes gift -> recipient blocked (423) AND creator cannot self-resume (403)
+  const modUnpubRes = await req(`/api/developer/gifts/${giftId}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', Cookie: allowlistedDevCookie },
+    body: JSON.stringify({ action: 'unpublish', reason: 'Regression test moderation check' }),
+  });
+  assert.strictEqual(modUnpubRes.status, 200);
+  assert.strictEqual((await req(`/api/gifts/${lifecycleSlug}/content`)).status, 423);
+
+  const selfBypassRes = await req('/api/gifts', {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', Cookie: userACookie },
+    body: JSON.stringify({ id: giftId, moderation_status: 'active' }),
+  });
+  assert.strictEqual(selfBypassRes.status, 403, 'Creator must not override moderator unpublish lock');
+
+  // Clean up test gift
+  await req('/api/gifts', {
+    method: 'DELETE',
+    headers: { 'Content-Type': 'application/json', Cookie: userACookie },
+    body: JSON.stringify({ id: giftId, confirm: true }),
+  });
+});
+
 console.log(`\n==============================================`);
 console.log(`🔒 LIVE SECURITY REGRESSION: ${passed}/${total} checks passed.`);
 console.log(`==============================================\n`);

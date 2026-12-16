@@ -5,6 +5,7 @@ import { MOCK_GIFTS } from '@/lib/mock-data';
 import { getMusicTrackById, DEFAULT_LIBRARY_TRACK } from '@/config/music-library';
 import { unpackDatabaseGift } from '@/lib/gifts/access-control';
 import { isCreatorSuspended } from '@/lib/gifts/creator-status';
+import { evaluateRecipientGiftAccess } from '@/lib/gifts/recipient-access';
 import { checkGiftExpiry } from '@/lib/expiry';
 import { verifyRecipientToken, getRecipientCookieName } from '@/lib/auth/recipient-session';
 import { isAuthorizedPreviewUser } from '@/lib/auth/roles';
@@ -64,13 +65,12 @@ export async function GET(
 
     if (!isAuthorizedPreview) {
       const suspended = await isCreatorSuspended(gift.owner_id);
-      if (
-        suspended ||
-        gift.moderation_status === 'paused' ||
-        gift.moderation_status === 'unpublished' ||
-        gift.status !== 'published'
-      ) {
-        return NextResponse.json({ error: 'Gift audio unavailable.' }, { status: 423 });
+      const accessEval = evaluateRecipientGiftAccess(gift, suspended);
+      if (!accessEval.allowed) {
+        return NextResponse.json(
+          { error: accessEval.httpStatus === 404 ? 'Gift not found.' : accessEval.message },
+          { status: accessEval.httpStatus }
+        );
       }
 
       const expiry = checkGiftExpiry(gift.expiry_enabled, gift.expires_at, gift.expiry_timezone);

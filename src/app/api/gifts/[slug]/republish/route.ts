@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { revalidatePath } from 'next/cache';
 import { MOCK_GIFTS } from '@/lib/mock-data';
 import { createAdminClient } from '@/lib/supabase/admin';
 import { requireGiftOwnership } from '@/lib/gifts/access-control';
@@ -87,6 +88,11 @@ export async function POST(
     } catch (dbErr) {
       console.warn('Database republish persistence note:', dbErr);
     }
+
+    try {
+      revalidatePath(`/g/${gift.slug}`);
+      revalidatePath('/admin/gifts');
+    } catch {}
 
     return NextResponse.json({
       success: true,

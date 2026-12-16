@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { revalidatePath } from 'next/cache';
 import { z } from 'zod';
 import { getAuthenticatedDeveloper, logDeveloperAction } from '@/lib/auth/roles';
 
@@ -221,6 +222,12 @@ export async function PATCH(request: NextRequest, { params }: RouteContext) {
     });
 
     const resultGift = updated || memGift;
+    if (resultGift?.slug) {
+      try {
+        revalidatePath(`/g/${resultGift.slug}`);
+      } catch {}
+    }
+
     return NextResponse.json({
       success: true,
       action,

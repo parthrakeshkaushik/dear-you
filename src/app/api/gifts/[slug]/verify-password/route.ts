@@ -14,6 +14,7 @@ import { MOCK_GIFTS } from '@/lib/mock-data';
 import { createAdminClient } from '@/lib/supabase/admin';
 import { unpackDatabaseGift } from '@/lib/gifts/access-control';
 import { isCreatorSuspended } from '@/lib/gifts/creator-status';
+import { evaluateRecipientGiftAccess } from '@/lib/gifts/recipient-access';
 
 const FRIENDLY_PASSWORD_MESSAGES = [
   "That was a good try! But I think there's another little secret to discover. Try again!",
@@ -76,48 +77,46 @@ export async function POST(
       );
     }
 
-    // Retrieve gift
-    let gift = MOCK_GIFTS[slug];
+    // Retrieve fresh gift from DB first, falling back to in-memory repository
+    let gift = null;
+    try {
+      const supabaseAdmin = createAdminClient();
+      const { data: dbGift } = await supabaseAdmin
+        .from('gifts')
+        .select('*')
+        .eq('slug', slug)
+        .maybeSingle();
 
-    if (!gift) {
-      try {
-        const supabaseAdmin = createAdminClient();
-        const { data: dbGift } = await supabaseAdmin
-          .from('gifts')
-          .select('*')
-          .eq('slug', slug)
-          .maybeSingle();
-
-        if (dbGift) {
-          gift = unpackDatabaseGift(dbGift);
-          MOCK_GIFTS[slug] = gift;
-        }
-      } catch (dbErr) {
-        console.warn('Verify password gift db fallback note:', dbErr);
+      if (dbGift) {
+        gift = unpackDatabaseGift(dbGift);
+        MOCK_GIFTS[slug] = gift;
       }
+    } catch (dbErr) {
+      console.warn('Verify password gift db lookup note:', dbErr);
+    }
+
+    if (!gift) {
+      gift = MOCK_GIFTS[slug];
     }
 
     if (!gift) {
       return NextResponse.json({ error: 'Gift not found' }, { status: 404 });
     }
 
-    // Moderation & Deletion check
-    if (gift.moderation_status === 'deleted' || gift.deleted_at) {
-      return NextResponse.json({ error: 'Gift not found' }, { status: 404 });
-    }
-
-    if (
-      gift.moderation_status === 'paused' ||
-      gift.moderation_status === 'unpublished' ||
-      gift.status !== 'published' ||
-      (await isCreatorSuspended(gift.owner_id))
-    ) {
+    // Moderation, deletion, creator suspension & publication status check
+    const creatorSuspended = await isCreatorSuspended(gift.owner_id);
+    const accessEval = evaluateRecipientGiftAccess(gift, creatorSuspended);
+    if (!accessEval.allowed) {
+      if (accessEval.httpStatus === 404) {
+        return NextResponse.json({ error: 'Gift not found' }, { status: 404 });
+      }
       return NextResponse.json(
         {
-          error: 'This gift is currently unavailable. Please contact the person who shared this gift with you.',
+          error: accessEval.message,
+          unavailableReason: accessEval.reason,
           isUnavailable: true,
         },
-        { status: 423 }
+        { status: accessEval.httpStatus }
       );
     }
 

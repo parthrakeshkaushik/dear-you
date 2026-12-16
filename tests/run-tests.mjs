@@ -1041,19 +1041,30 @@ await asyncTest('Demo card password "special" successfully hashes and verifies w
   assert.strictEqual(wrongMatches, false);
 });
 
-test('Public metadata strips password hints for real user cards while exposing for demo card only', () => {
-  function getPublicHint(card) {
+test('Public metadata shows configured non-empty hint safely and hides hint cleanly when empty/unset', () => {
+  function resolvePublicHint(card) {
     if (card.is_demo || card.slug === 'demo' || card.slug === 'demo-gift') {
       return 'special';
     }
-    return undefined; // Strictly private for real customer cards
+    return typeof card.password_hint === 'string' && card.password_hint.trim().length > 0
+      ? card.password_hint.trim()
+      : undefined;
   }
 
   const demoCard = { slug: 'demo-gift', is_demo: true, password_hint: 'special' };
-  const realCard = { slug: 'maya-wedding', is_demo: false, password_hint: 'Our first date' };
+  const realCardWithHint = { slug: 'maya-wedding', is_demo: false, password_hint: 'Our first date' };
+  const realCardNoHint = { slug: 'tannu', is_demo: false, password_hint: '   ' };
 
-  assert.strictEqual(getPublicHint(demoCard), 'special');
-  assert.strictEqual(getPublicHint(realCard), undefined);
+  assert.strictEqual(resolvePublicHint(demoCard), 'special');
+  assert.strictEqual(resolvePublicHint(realCardWithHint), 'Our first date');
+  assert.strictEqual(resolvePublicHint(realCardNoHint), undefined);
+
+  const gateCode = fs.readFileSync('src/components/recipient/PasswordGate.tsx', 'utf8');
+  assert.strictEqual(
+    gateCode.includes('No password hint was left for this gift'),
+    false,
+    'PasswordGate must not render an empty-hint fallback message when no hint exists'
+  );
 });
 
 // -------------------------------------------------------------
@@ -5562,6 +5573,117 @@ test('Recipient /g/[slug] page forces dynamic lookup, canonical slug links are u
     devGiftsApiCode.includes('/g/${g.slug}') && !devGiftsApiCode.includes('/gift/${g.slug}'),
     true,
     'Developer API must link to canonical /g/<slug> route'
+  );
+});
+
+// -------------------------------------------------------------
+// 61. RECIPIENT ACCESS DIFFERENTIATION & AUTOSAVE PUBLISH INVARIANT TESTS
+// -------------------------------------------------------------
+console.log('\n--- 61. Recipient Access Differentiation & Autosave Publish Invariant Tests ---');
+
+import { evaluateRecipientGiftAccess } from '../src/lib/gifts/recipient-access.ts';
+
+test('evaluateRecipientGiftAccess distinguishes published, draft, paused, suspended, deleted, missing, archived, and legacy rows', () => {
+  // 1. Normal published gift
+  const publishedRes = evaluateRecipientGiftAccess(
+    { status: 'published', moderation_status: 'active', deleted_at: null },
+    false
+  );
+  assert.strictEqual(publishedRes.allowed, true);
+  assert.strictEqual(publishedRes.reason, 'active');
+
+  // 2. Legacy published gift with null/omitted moderation_status must remain accessible
+  const legacyNullModRes = evaluateRecipientGiftAccess(
+    { status: 'published', moderation_status: null, deleted_at: null },
+    false
+  );
+  assert.strictEqual(legacyNullModRes.allowed, true);
+  assert.strictEqual(legacyNullModRes.reason, 'active');
+
+  // 3. Legacy gift with omitted status but valid published_at remains accessible
+  const legacyPublishedAtRes = evaluateRecipientGiftAccess(
+    { status: undefined, published_at: '2026-12-01T00:00:00Z', moderation_status: undefined },
+    false
+  );
+  assert.strictEqual(legacyPublishedAtRes.allowed, true);
+
+  // 4. Draft gift returns draft reason and draft-specific heading (not generic moderation paused)
+  const draftRes = evaluateRecipientGiftAccess(
+    { status: 'draft', moderation_status: 'active', deleted_at: null },
+    false
+  );
+  assert.strictEqual(draftRes.allowed, false);
+  assert.strictEqual(draftRes.httpStatus, 423);
+  assert.strictEqual(draftRes.reason, 'draft');
+  assert.ok(draftRes.heading.includes('not published yet'));
+
+  // 5. Creator/moderator paused gift
+  const pausedRes = evaluateRecipientGiftAccess(
+    { status: 'published', moderation_status: 'paused', deleted_at: null },
+    false
+  );
+  assert.strictEqual(pausedRes.allowed, false);
+  assert.strictEqual(pausedRes.reason, 'moderator_paused');
+
+  // 6. Moderator unpublished gift
+  const unpubRes = evaluateRecipientGiftAccess(
+    { status: 'published', moderation_status: 'unpublished', deleted_at: null },
+    false
+  );
+  assert.strictEqual(unpubRes.allowed, false);
+  assert.strictEqual(unpubRes.reason, 'moderator_unpublished');
+
+  // 7. Creator suspended overrides published status
+  const suspendedRes = evaluateRecipientGiftAccess(
+    { status: 'published', moderation_status: 'active', deleted_at: null },
+    true
+  );
+  assert.strictEqual(suspendedRes.allowed, false);
+  assert.strictEqual(suspendedRes.reason, 'creator_suspended');
+
+  // 8. Archived gift
+  const archivedRes = evaluateRecipientGiftAccess(
+    { status: 'archived', moderation_status: 'active', deleted_at: null },
+    false
+  );
+  assert.strictEqual(archivedRes.allowed, false);
+  assert.strictEqual(archivedRes.reason, 'archived');
+
+  // 9. Deleted & missing gifts fail with 404
+  assert.strictEqual(evaluateRecipientGiftAccess(null, false).httpStatus, 404);
+  assert.strictEqual(
+    evaluateRecipientGiftAccess({ status: 'published', moderation_status: 'deleted' }, false).httpStatus,
+    404
+  );
+  assert.strictEqual(
+    evaluateRecipientGiftAccess({ status: 'published', deleted_at: '2026-12-01T00:00:00Z' }, false).httpStatus,
+    404
+  );
+});
+
+test('Gift Builder and POST /api/gifts preserve published status during autosave edits', () => {
+  const createPageCode = fs.readFileSync('src/app/admin/create/page.tsx', 'utf8');
+  const giftsApiCode = fs.readFileSync('src/app/api/gifts/route.ts', 'utf8');
+  const recipientPageCode = fs.readFileSync('src/app/g/[slug]/page.tsx', 'utf8');
+
+  assert.strictEqual(
+    createPageCode.includes('giftStatusRef') &&
+      createPageCode.includes('saveDraft(giftStatusRef.current, { isAutosave: true })') &&
+      !createPageCode.includes("onClick={() => saveDraft('draft')}"),
+    true,
+    'Builder autosave and manual save buttons must preserve published gift status instead of overwriting with draft'
+  );
+  assert.strictEqual(
+    giftsApiCode.includes("is_autosave && existingGift?.status === 'published'") &&
+      giftsApiCode.includes("? 'published'"),
+    true,
+    'POST /api/gifts must refuse to demote an already-published gift when is_autosave=true'
+  );
+  assert.strictEqual(
+    recipientPageCode.includes('evaluateRecipientGiftAccess') &&
+      recipientPageCode.includes('heading={accessEval.heading}'),
+    true,
+    '/g/[slug] must use evaluateRecipientGiftAccess to distinguish draft, paused, archived, and suspended states'
   );
 });
 

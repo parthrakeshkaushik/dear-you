@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { revalidatePath } from 'next/cache';
 import { hashPassword } from '@/lib/auth/password';
 import { MOCK_GIFTS } from '@/lib/mock-data';
 import { createAdminClient } from '@/lib/supabase/admin';
@@ -26,6 +27,17 @@ export async function POST(
     if (!new_password || typeof new_password !== 'string' || new_password.trim().length === 0) {
       return NextResponse.json(
         { error: 'Please enter a valid new password.' },
+        { status: 400 }
+      );
+    }
+
+    if (
+      typeof password_hint === 'string' &&
+      password_hint.trim().length > 0 &&
+      password_hint.trim().toLowerCase() === new_password.trim().toLowerCase()
+    ) {
+      return NextResponse.json(
+        { error: 'Password hint cannot be identical to the new password.' },
         { status: 400 }
       );
     }
@@ -86,6 +98,11 @@ export async function POST(
     } catch (dbErr) {
       console.warn('Database password update note:', dbErr);
     }
+
+    try {
+      revalidatePath(`/g/${gift.slug}`);
+      revalidatePath('/admin/gifts');
+    } catch {}
 
     return NextResponse.json({
       success: true,

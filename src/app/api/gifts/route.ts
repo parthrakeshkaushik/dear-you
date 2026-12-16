@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { revalidatePath } from 'next/cache';
 import { MOCK_GIFTS } from '@/lib/mock-data';
-import { hashPassword } from '@/lib/auth/password';
+import { hashPassword, verifyPassword } from '@/lib/auth/password';
 import { createAdminClient } from '@/lib/supabase/admin';
 import { resolveAuthenticatedUserFromRequest, findDisallowedPrivilegedFields } from '@/lib/auth/roles';
 import {
@@ -269,7 +270,11 @@ export async function GET(request: NextRequest) {
           card.slug !== 'demo-gift' &&
           card.is_demo !== true
       )
-      .map((card) => ({ ...card, password_hash: undefined }));
+      .map((card) => ({
+        ...card,
+        has_password: Boolean(card.password_hash),
+        password_hash: undefined,
+      }));
 
     if (searchId || searchSlug) {
       if (strictlyFilteredCards.length === 0) {
@@ -345,12 +350,12 @@ export async function POST(request: NextRequest) {
     const {
       draft_id,
       id: existingProvidedId,
-      recipient_name = '',
+      recipient_name,
       title,
       slug: requestedSlug,
-      event_type = 'Birthday',
+      event_type,
       event_date,
-      selected_theme = 'dreamy',
+      selected_theme,
       theme_config,
       introduction,
       welcome_heading,
@@ -361,9 +366,9 @@ export async function POST(request: NextRequest) {
       closing_message,
       password,
       password_hint,
-      expiry_enabled = false,
+      expiry_enabled,
       expires_at,
-      expiry_timezone = 'Asia/Kolkata',
+      expiry_timezone,
       expiry_heading,
       expiry_message,
       music_enabled,
@@ -387,7 +392,8 @@ export async function POST(request: NextRequest) {
       wishes,
       password_page_config,
       expiry_page_config,
-      status = 'published',
+      status,
+      is_autosave = false,
     } = body;
 
     if (
@@ -534,14 +540,42 @@ export async function POST(request: NextRequest) {
     // Generate fresh RFC4122 UUID if not provided or if legacy non-UUID format
     const finalId = targetId && isValidUuid(targetId) ? targetId : crypto.randomUUID();
 
-    // Hash password if set and updated
+    // Prevent password hint from exposing the plaintext password itself
+    const normalizedIncomingHint =
+      password_hint === undefined
+        ? existingGift?.password_hint
+        : typeof password_hint === 'string' && password_hint.trim().length > 0
+        ? password_hint.trim()
+        : undefined;
+
+    if (
+      password &&
+      typeof password === 'string' &&
+      password.trim().length > 0 &&
+      normalizedIncomingHint &&
+      normalizedIncomingHint.toLowerCase() === password.trim().toLowerCase()
+    ) {
+      return NextResponse.json(
+        { error: 'Password hint cannot be identical to the access password.' },
+        { status: 400 }
+      );
+    }
+
+    // Hash password only when a non-empty password is provided and actually changed
     let passwordHash: string | undefined = existingGift?.password_hash;
     let passwordVersion = existingGift?.password_version || 1;
 
-    if (password && password.trim().length > 0) {
-      passwordHash = await hashPassword(password.trim());
-      if (existingGift?.password_hash && passwordHash !== existingGift.password_hash) {
-        passwordVersion = (existingGift.password_version || 1) + 1;
+    if (password && typeof password === 'string' && password.trim().length > 0) {
+      const cleanPassword = password.trim();
+      let unchanged = false;
+      if (existingGift?.password_hash) {
+        unchanged = await verifyPassword(cleanPassword, existingGift.password_hash);
+      }
+      if (!unchanged) {
+        passwordHash = await hashPassword(cleanPassword);
+        if (existingGift?.password_hash) {
+          passwordVersion = (existingGift.password_version || 1) + 1;
+        }
       }
     }
 
@@ -663,36 +697,72 @@ export async function POST(request: NextRequest) {
       wishes: wishes || existingGift?.wishes || [],
     };
 
+    // Invariant: autosave pings and partial updates must never accidentally demote an already-published gift
+    const requestedOrExistingStatus =
+      status !== undefined ? status : existingGift?.status ?? 'published';
+    const normalizedRequestedStatus: Gift['status'] =
+      requestedOrExistingStatus === 'draft' ||
+      requestedOrExistingStatus === 'archived' ||
+      requestedOrExistingStatus === 'published'
+        ? requestedOrExistingStatus
+        : existingGift?.status || 'published';
+    const resolvedStatus: Gift['status'] =
+      is_autosave && existingGift?.status === 'published'
+        ? 'published'
+        : normalizedRequestedStatus;
+
+    const resolvedRecipientName =
+      recipient_name !== undefined
+        ? (String(recipient_name) || 'Dear Someone').trim()
+        : existingGift?.recipient_name || 'Dear Someone';
+    const resolvedTitle =
+      title !== undefined
+        ? String(title).trim() ||
+          (resolvedRecipientName ? `A Special Surprise for ${resolvedRecipientName}` : 'Untitled Card')
+        : existingGift?.title ||
+          (resolvedRecipientName ? `A Special Surprise for ${resolvedRecipientName}` : 'Untitled Card');
+    const resolvedExpiryEnabled =
+      expiry_enabled !== undefined ? !!expiry_enabled : Boolean(existingGift?.expiry_enabled);
+    const resolvedExpiresAt = resolvedExpiryEnabled
+      ? expires_at !== undefined
+        ? expires_at
+        : existingGift?.expires_at || null
+      : null;
+
     const savedGift: Gift = {
       ...(existingGift || {}),
       id: finalId,
       owner_id: preservedOwnerId,
-      recipient_name: (recipient_name || 'Dear Someone').trim(),
-      title: title?.trim() || (recipient_name ? `A Special Surprise for ${recipient_name}` : 'Untitled Card'),
+      recipient_name: resolvedRecipientName,
+      title: resolvedTitle,
       slug: finalSlug,
-      event_type,
-      event_date,
-      selected_theme,
+      event_type: event_type ?? existingGift?.event_type ?? 'Birthday',
+      event_date: event_date !== undefined ? event_date : existingGift?.event_date,
+      selected_theme: selected_theme ?? existingGift?.selected_theme ?? 'dreamy',
       theme_config: finalThemeConfig,
       password_page_config: finalPasswordPageConfig,
       expiry_page_config: finalExpiryPageConfig,
-      status,
-      introduction,
-      welcome_heading,
-      welcome_message,
-      welcome_button_text,
-      gift_box_message,
-      scratch_card_hidden_text,
-      closing_message,
+      status: resolvedStatus,
+      introduction: introduction !== undefined ? introduction : existingGift?.introduction,
+      welcome_heading: welcome_heading !== undefined ? welcome_heading : existingGift?.welcome_heading,
+      welcome_message: welcome_message !== undefined ? welcome_message : existingGift?.welcome_message,
+      welcome_button_text:
+        welcome_button_text !== undefined ? welcome_button_text : existingGift?.welcome_button_text,
+      gift_box_message: gift_box_message !== undefined ? gift_box_message : existingGift?.gift_box_message,
+      scratch_card_hidden_text:
+        scratch_card_hidden_text !== undefined
+          ? scratch_card_hidden_text
+          : existingGift?.scratch_card_hidden_text,
+      closing_message: closing_message !== undefined ? closing_message : existingGift?.closing_message,
       password_hash: passwordHash,
-      password_hint: password_hint?.trim() || undefined,
+      password_hint: normalizedIncomingHint,
       password_version: passwordVersion,
-      is_demo: false,
-      expiry_enabled: !!expiry_enabled,
-      expires_at: expiry_enabled ? expires_at : null,
-      expiry_timezone,
-      expiry_heading,
-      expiry_message,
+      is_demo: Boolean(existingGift?.is_demo),
+      expiry_enabled: resolvedExpiryEnabled,
+      expires_at: resolvedExpiresAt,
+      expiry_timezone: expiry_timezone ?? existingGift?.expiry_timezone ?? 'Asia/Kolkata',
+      expiry_heading: expiry_heading !== undefined ? expiry_heading : existingGift?.expiry_heading,
+      expiry_message: expiry_message !== undefined ? expiry_message : existingGift?.expiry_message,
       music_enabled: resolvedMusicEnabled,
       music_source: resolvedMusicSource,
       library_track_id: resolvedLibraryTrackId,
@@ -704,7 +774,7 @@ export async function POST(request: NextRequest) {
       loop_enabled: resolvedLoopEnabled,
       music_url: finalMusicUrl,
       music_title: finalMusicTitle,
-      memory_wall_config,
+      memory_wall_config: memory_wall_config !== undefined ? memory_wall_config : existingGift?.memory_wall_config,
       sections: sections || existingGift?.sections || [],
       memories: memories || existingGift?.memories || [],
       timeline_entries: timeline_entries || existingGift?.timeline_entries || [],
@@ -715,7 +785,7 @@ export async function POST(request: NextRequest) {
       created_at: existingGift?.created_at || new Date().toISOString(),
       updated_at: new Date().toISOString(),
       published_at:
-        status === 'published'
+        resolvedStatus === 'published'
           ? existingGift?.published_at || new Date().toISOString()
           : null,
     };
@@ -855,9 +925,21 @@ export async function POST(request: NextRequest) {
       }
     }
 
+    try {
+      revalidatePath(`/g/${finalSlug}`);
+      if (existingGift?.slug && existingGift.slug !== finalSlug) {
+        revalidatePath(`/g/${existingGift.slug}`);
+      }
+      revalidatePath('/admin/gifts');
+    } catch {}
+
     return NextResponse.json({
       success: true,
-      gift: { ...savedGift, password_hash: undefined },
+      gift: {
+        ...savedGift,
+        has_password: Boolean(savedGift.password_hash),
+        password_hash: undefined,
+      },
       draft_id: finalId,
       url: `/g/${finalSlug}`,
     });
@@ -869,11 +951,13 @@ export async function POST(request: NextRequest) {
 
 /**
  * PATCH /api/gifts
- * Quick metadata update (e.g. rename draft). Enforces strict ownership.
+ * Partial metadata, publish/draft toggle, or creator pause/resume update.
+ * Enforces strict ownership and prevents creators from overriding moderator locks.
  */
 export async function PATCH(request: NextRequest) {
   try {
-    const { id, title, recipient_name } = await request.json();
+    const body = await request.json();
+    const { id, title, recipient_name, status, moderation_status } = body;
     if (!id) {
       return NextResponse.json({ error: 'Card ID is required' }, { status: 400 });
     }
@@ -881,6 +965,37 @@ export async function PATCH(request: NextRequest) {
     const ownership = await requireGiftOwnership(request, id);
     if (!ownership.ok) {
       return NextResponse.json({ error: ownership.error }, { status: ownership.status });
+    }
+
+    if (
+      status !== undefined &&
+      status !== 'draft' &&
+      status !== 'published' &&
+      status !== 'archived'
+    ) {
+      return NextResponse.json({ error: 'Invalid gift status.' }, { status: 400 });
+    }
+
+    if (
+      moderation_status !== undefined &&
+      moderation_status !== 'active' &&
+      moderation_status !== 'paused'
+    ) {
+      return NextResponse.json(
+        { error: 'Creators can only toggle between active and paused visibility.' },
+        { status: 403 }
+      );
+    }
+
+    if (
+      moderation_status === 'active' &&
+      ownership.gift.moderation_status === 'unpublished' &&
+      !ownership.user.isDeveloper
+    ) {
+      return NextResponse.json(
+        { error: 'Forbidden: Platform-moderated gifts cannot be self-resumed.' },
+        { status: 403 }
+      );
     }
 
     if (title !== undefined) {
@@ -896,6 +1011,16 @@ export async function PATCH(request: NextRequest) {
     const updatedGift = { ...ownership.gift };
     if (title !== undefined) updatedGift.title = title.trim();
     if (recipient_name !== undefined) updatedGift.recipient_name = recipient_name.trim();
+    if (status !== undefined) {
+      updatedGift.status = status;
+      updatedGift.published_at =
+        status === 'published'
+          ? ownership.gift.published_at || new Date().toISOString()
+          : null;
+    }
+    if (moderation_status !== undefined) {
+      updatedGift.moderation_status = moderation_status;
+    }
     updatedGift.updated_at = new Date().toISOString();
 
     if (MOCK_GIFTS[updatedGift.slug]) {
@@ -903,25 +1028,43 @@ export async function PATCH(request: NextRequest) {
     }
 
     if (isValidUuid(id)) {
-      try {
-        const supabaseAdmin = createAdminClient();
-        const updates: Record<string, any> = { updated_at: updatedGift.updated_at };
-        if (title !== undefined) updates.title = title.trim();
-        if (recipient_name !== undefined) updates.recipient_name = recipient_name.trim();
+      const supabaseAdmin = createAdminClient();
+      const updates: Record<string, any> = { updated_at: updatedGift.updated_at };
+      if (title !== undefined) updates.title = title.trim();
+      if (recipient_name !== undefined) updates.recipient_name = recipient_name.trim();
+      if (status !== undefined) {
+        updates.status = status;
+        updates.published_at = updatedGift.published_at;
+      }
+      if (moderation_status !== undefined) {
+        updates.moderation_status = moderation_status;
+      }
 
-        let query = supabaseAdmin.from('gifts').update(updates).eq('id', id);
-        if (!ownership.user.isDeveloper) {
-          query = query.eq('owner_id', ownership.user.userId);
-        }
-        await query;
-      } catch (err) {
-        console.warn('DB update note:', err);
+      let query = supabaseAdmin.from('gifts').update(updates).eq('id', id);
+      if (!ownership.user.isDeveloper) {
+        query = query.eq('owner_id', ownership.user.userId);
+      }
+      const { error: updateErr } = await query;
+      if (updateErr) {
+        return NextResponse.json(
+          { error: 'Failed to update gift status in database.' },
+          { status: 500 }
+        );
       }
     }
 
+    try {
+      revalidatePath(`/g/${updatedGift.slug}`);
+      revalidatePath('/admin/gifts');
+    } catch {}
+
     return NextResponse.json({
       success: true,
-      gift: { ...updatedGift, password_hash: undefined },
+      gift: {
+        ...updatedGift,
+        has_password: Boolean(updatedGift.password_hash),
+        password_hash: undefined,
+      },
     });
   } catch (error: any) {
     return NextResponse.json({ error: error.message }, { status: 500 });
