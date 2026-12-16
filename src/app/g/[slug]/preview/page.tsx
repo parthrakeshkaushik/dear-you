@@ -5,6 +5,10 @@ import { RecipientExperience } from '@/components/recipient/RecipientExperience'
 import { getVerifiedUserFromCookies } from '@/lib/auth/server-auth';
 import { getGiftWithChildCollections } from '@/lib/gifts/fetch-gift';
 import { Eye, ArrowLeft } from 'lucide-react';
+import { LegacyBlobPhotoRescue } from '@/components/admin/LegacyBlobPhotoRescue';
+
+export const dynamic = 'force-dynamic';
+export const revalidate = 0;
 
 interface PageProps {
   params: {
@@ -61,6 +65,11 @@ export default async function GiftPreviewPage({ params }: PageProps) {
       </div>
 
       <RecipientExperience gift={sanitizedGift} initialUnlocked={true} isPreview={true} />
+      <LegacyBlobPhotoRescue
+        giftId={sanitizedGift.id}
+        giftSlug={sanitizedGift.slug}
+        memories={sanitizedGift.memories}
+      />
     </div>
   );
 }

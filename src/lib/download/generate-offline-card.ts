@@ -1,7 +1,8 @@
 import crypto from 'node:crypto';
-import { Gift } from '@/types/gift';
+import { Gift, SectionType } from '@/types/gift';
 import { THEME_PRESETS } from '@/config/themes';
 import { getScratchCardPalette } from '@/lib/theme/scratch-card-theme';
+import { getVisibleRecipientSections } from '@/lib/gifts/features';
 import {
   escapeHtml,
   sanitizeAssetUrl,
@@ -299,6 +300,139 @@ export function generateOfflineCardHtml(gift: Gift): string {
   const safeScratchBg = sanitizeCssColor(scratchPalette.revealBg, '#FFFDF5');
   const safeScratchText = sanitizeCssColor(scratchPalette.textColor, '#2E1065');
   const safeScratchBorder = sanitizeCssColor(scratchPalette.revealBorder, '#DDD6FE');
+
+  const visibleSections = getVisibleRecipientSections(gift);
+  const renderedBlocks: string[] = [];
+  let emittedMemoriesGallery = false;
+
+  const pushSectionBlock = (sectionType: SectionType) => {
+    switch (sectionType) {
+      case 'gift_box':
+        renderedBlocks.push(`
+    <!-- Interactive Surprise Box -->
+    <section class="section-block">
+      <div class="section-header">
+        <span class="section-subtitle">Surprise Reveal</span>
+        <h2 class="section-title">Tap the Gift Box</h2>
+      </div>
+      <div class="gift-box-interactive">
+        <div id="gift-box-trigger" class="gift-box-icon">🎁</div>
+        <p style="font-size: 12px; color: var(--muted); margin-top: 8px;">Tap to unwrap</p>
+        <div id="gift-reveal" class="gift-message-reveal">
+          <p>"${giftBoxMessage}"</p>
+        </div>
+      </div>
+    </section>`);
+        break;
+      case 'memory_wall':
+      case 'memories':
+        if (emittedMemoriesGallery || memories.length === 0) return;
+        emittedMemoriesGallery = true;
+        renderedBlocks.push(`
+      <section class="section-block">
+        <div class="section-header">
+          <span class="section-subtitle">Memory Wall</span>
+          <h2 class="section-title">Moments We Treasure</h2>
+        </div>
+        <div class="memories-grid">
+          ${memoriesHtml}
+        </div>
+      </section>`);
+        break;
+      case 'timeline':
+        if (timeline.length === 0) return;
+        renderedBlocks.push(`
+      <section class="section-block">
+        <div class="section-header">
+          <span class="section-subtitle">Journey Milestones</span>
+          <h2 class="section-title">Our Timeline</h2>
+        </div>
+        <div class="timeline-container">
+          ${timelineHtml}
+        </div>
+      </section>`);
+        break;
+      case 'scratch_card':
+        renderedBlocks.push(`
+    <!-- Scratch Card Experience -->
+    <section class="section-block">
+      <div class="section-header">
+        <span class="section-subtitle">A Playful Mystery</span>
+        <h2 class="section-title">Golden Scratch Card</h2>
+      </div>
+      <div id="scratch-card-box" class="scratch-container">
+        <div class="scratch-cover">
+          <span>✨ Click to scratch and reveal your secret note ✨</span>
+        </div>
+        <div class="scratch-hidden-content">
+          <p style="color: ${safeScratchText};">&ldquo;${scratchMessage}&rdquo;</p>
+        </div>
+      </div>
+    </section>`);
+        break;
+      case 'quiz':
+        if (quiz.length === 0) return;
+        renderedBlocks.push(`
+      <section class="section-block">
+        <div class="section-header">
+          <span class="section-subtitle">Shared Trivia</span>
+          <h2 class="section-title">How Well Do You Remember?</h2>
+        </div>
+        ${quizHtml}
+      </section>`);
+        break;
+      case 'letters':
+        if (letters.length === 0) return;
+        renderedBlocks.push(`
+      <section class="section-block">
+        <div class="section-header">
+          <span class="section-subtitle">Personal Letter</span>
+          <h2 class="section-title">Words From the Heart</h2>
+        </div>
+        ${lettersHtml}
+      </section>`);
+        break;
+      case 'secret_messages':
+        if (secrets.length === 0) return;
+        renderedBlocks.push(`
+      <section class="section-block">
+        <div class="section-header">
+          <span class="section-subtitle">Hidden Treasures</span>
+          <h2 class="section-title">Secret Notes</h2>
+        </div>
+        ${secretsHtml}
+      </section>`);
+        break;
+      case 'future_wishes':
+        if (wishes.length === 0) return;
+        renderedBlocks.push(`
+      <section class="section-block">
+        <div class="section-header">
+          <span class="section-subtitle">Hopes & Dreams</span>
+          <h2 class="section-title">Wishes For Your Days Ahead</h2>
+        </div>
+        ${wishesHtml}
+      </section>`);
+        break;
+      case 'closing':
+        renderedBlocks.push(`
+    <!-- Closing Note -->
+    <section class="section-block" style="text-align: center;">
+      <span class="section-subtitle">Closing Words</span>
+      <h2 class="section-title" style="margin-bottom: 16px;">Forever Treasured</h2>
+      <p style="font-size: 15px; color: var(--muted); max-width: 600px; margin: 0 auto;">
+        ${closingMessage}
+      </p>
+    </section>`);
+        break;
+      default:
+        break;
+    }
+  };
+
+  for (const sType of visibleSections) {
+    pushSectionBlock(sType);
+  }
 
   return `<!DOCTYPE html>
 <html lang="en">
@@ -909,115 +1043,7 @@ export function generateOfflineCardHtml(gift: Gift): string {
 
     <div id="journey-start"></div>
 
-    <!-- Interactive Surprise Box -->
-    <section class="section-block">
-      <div class="section-header">
-        <span class="section-subtitle">Surprise Reveal</span>
-        <h2 class="section-title">Tap the Gift Box</h2>
-      </div>
-      <div class="gift-box-interactive">
-        <div id="gift-box-trigger" class="gift-box-icon">🎁</div>
-        <p style="font-size: 12px; color: var(--muted); margin-top: 8px;">Tap to unwrap</p>
-        <div id="gift-reveal" class="gift-message-reveal">
-          <p>"${giftBoxMessage}"</p>
-        </div>
-      </div>
-    </section>
-
-    <!-- Memory Wall & Photos -->
-    ${memories.length > 0 ? `
-      <section class="section-block">
-        <div class="section-header">
-          <span class="section-subtitle">Memory Wall</span>
-          <h2 class="section-title">Moments We Treasure</h2>
-        </div>
-        <div class="memories-grid">
-          ${memoriesHtml}
-        </div>
-      </section>
-    ` : ''}
-
-    <!-- Timeline of Memories -->
-    ${timeline.length > 0 ? `
-      <section class="section-block">
-        <div class="section-header">
-          <span class="section-subtitle">Journey Milestones</span>
-          <h2 class="section-title">Our Timeline</h2>
-        </div>
-        <div class="timeline-container">
-          ${timelineHtml}
-        </div>
-      </section>
-    ` : ''}
-
-    <!-- Scratch Card Experience -->
-    <section class="section-block">
-      <div class="section-header">
-        <span class="section-subtitle">A Playful Mystery</span>
-        <h2 class="section-title">Golden Scratch Card</h2>
-      </div>
-      <div id="scratch-card-box" class="scratch-container">
-        <div class="scratch-cover">
-          <span>✨ Click to scratch and reveal your secret note ✨</span>
-        </div>
-        <div class="scratch-hidden-content">
-          <p style="color: ${safeScratchText};">&ldquo;${scratchMessage}&rdquo;</p>
-        </div>
-      </div>
-    </section>
-
-    <!-- Interactive Quiz -->
-    ${quiz.length > 0 ? `
-      <section class="section-block">
-        <div class="section-header">
-          <span class="section-subtitle">Shared Trivia</span>
-          <h2 class="section-title">How Well Do You Remember?</h2>
-        </div>
-        ${quizHtml}
-      </section>
-    ` : ''}
-
-    <!-- Heartfelt Letters -->
-    ${letters.length > 0 ? `
-      <section class="section-block">
-        <div class="section-header">
-          <span class="section-subtitle">Personal Letter</span>
-          <h2 class="section-title">Words From the Heart</h2>
-        </div>
-        ${lettersHtml}
-      </section>
-    ` : ''}
-
-    <!-- Secret Notes -->
-    ${secrets.length > 0 ? `
-      <section class="section-block">
-        <div class="section-header">
-          <span class="section-subtitle">Hidden Treasures</span>
-          <h2 class="section-title">Secret Notes</h2>
-        </div>
-        ${secretsHtml}
-      </section>
-    ` : ''}
-
-    <!-- Wishes -->
-    ${wishes.length > 0 ? `
-      <section class="section-block">
-        <div class="section-header">
-          <span class="section-subtitle">Hopes & Dreams</span>
-          <h2 class="section-title">Wishes For Your Days Ahead</h2>
-        </div>
-        ${wishesHtml}
-      </section>
-    ` : ''}
-
-    <!-- Closing Note -->
-    <section class="section-block" style="text-align: center;">
-      <span class="section-subtitle">Closing Words</span>
-      <h2 class="section-title" style="margin-bottom: 16px;">Forever Treasured</h2>
-      <p style="font-size: 15px; color: var(--muted); max-width: 600px; margin: 0 auto;">
-        ${closingMessage}
-      </p>
-    </section>
+${renderedBlocks.join('\n')}
 
     <!-- Keepsake Footer -->
     <footer class="keepsake-footer">

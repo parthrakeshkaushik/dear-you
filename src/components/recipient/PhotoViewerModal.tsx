@@ -5,7 +5,7 @@ import { motion, AnimatePresence } from 'framer-motion';
 import { X, ChevronLeft, ChevronRight, Calendar, Camera } from 'lucide-react';
 import { MemoryItem } from '@/types/gift';
 import { formatDate } from '@/lib/utils';
-import { sanitizeAssetUrl } from '@/lib/security/html-escape.mjs';
+import { SafeGiftImage } from './SafeGiftImage';
 
 interface PhotoViewerModalProps {
   isOpen: boolean;
@@ -198,11 +198,13 @@ export function PhotoViewerModal({
           >
             {/* Photograph Container */}
             <div className="relative flex-1 min-h-[260px] max-h-[64vh] flex items-center justify-center bg-black/60 overflow-hidden">
-              <img
-                src={sanitizeAssetUrl(currentPhoto.image_path) || undefined}
+              <SafeGiftImage
+                src={currentPhoto.image_path}
                 alt={currentPhoto.caption || 'Memory photograph'}
+                itemId={currentPhoto.id}
+                sectionLabel="PhotoViewerModal"
                 className="max-h-[64vh] w-auto max-w-full object-contain pointer-events-auto"
-                loading="eager"
+                fallbackClassName="w-full min-h-[260px] max-h-[64vh]"
               />
             </div>
 

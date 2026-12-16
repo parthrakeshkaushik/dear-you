@@ -9,6 +9,11 @@ import {
   requireGiftOwnership,
   verifyAudioStoragePathOwnership,
 } from '@/lib/gifts/access-control';
+import {
+  extractPhotoStoragePath,
+  verifyPhotoStoragePathOwnership,
+  buildCanonicalGiftPhotoUrl,
+} from '@/lib/photos/photo-storage-server';
 import { isValidUuid, isSafeCustomStoragePath } from '@/lib/security/path-and-url';
 import { sanitizeAssetUrl } from '@/lib/security/html-escape.mjs';
 import { validateImageDataUriServer } from '@/lib/security/file-security.mjs';
@@ -537,6 +542,34 @@ export async function POST(request: NextRequest) {
       console.warn('Slug collision check warning:', colErr);
     }
 
+    // Object-level ownership validation for attached custom photo storage paths
+    const photoRefsToVerify: Array<string | undefined | null> = [
+      typeof body.cover_image === 'string' ? body.cover_image : undefined,
+      ...(Array.isArray(memories)
+        ? memories.flatMap((m: any) => [m?.image_path, m?.image_url])
+        : []),
+      ...(Array.isArray(timeline_entries)
+        ? timeline_entries.map((t: any) => t?.image_path)
+        : []),
+    ];
+    for (const ref of photoRefsToVerify) {
+      const photoPath = extractPhotoStoragePath(ref);
+      if (photoPath) {
+        const photoOwnership = await verifyPhotoStoragePathOwnership(
+          photoPath,
+          userId,
+          authUser.isDeveloper,
+          existingGift?.id
+        );
+        if (!photoOwnership.ok) {
+          return NextResponse.json(
+            { error: photoOwnership.error },
+            { status: photoOwnership.status }
+          );
+        }
+      }
+    }
+
     // Generate fresh RFC4122 UUID if not provided or if legacy non-UUID format
     const finalId = targetId && isValidUuid(targetId) ? targetId : crypto.randomUUID();
 
@@ -670,6 +703,30 @@ export async function POST(request: NextRequest) {
         : null
       : validOwnerId;
 
+    const canonicalizePhotoRef = (val: unknown): any => {
+      if (typeof val !== 'string') return val;
+      const photoPath = extractPhotoStoragePath(val);
+      return photoPath ? buildCanonicalGiftPhotoUrl(finalId, photoPath) : val;
+    };
+
+    const canonicalCoverImage =
+      body.cover_image !== undefined
+        ? canonicalizePhotoRef(body.cover_image)
+        : existingGift?.cover_image;
+    const canonicalMemories = Array.isArray(memories)
+      ? memories.map((m: any) => ({
+          ...m,
+          ...(m?.image_path !== undefined ? { image_path: canonicalizePhotoRef(m.image_path) } : {}),
+          ...(m?.image_url !== undefined ? { image_url: canonicalizePhotoRef(m.image_url) } : {}),
+        }))
+      : existingGift?.memories || [];
+    const canonicalTimelineEntries = Array.isArray(timeline_entries)
+      ? timeline_entries.map((t: any) => ({
+          ...t,
+          ...(t?.image_path !== undefined ? { image_path: canonicalizePhotoRef(t.image_path) } : {}),
+        }))
+      : existingGift?.timeline_entries || [];
+
     const finalThemeConfig = {
       ...(theme_config || existingGift?.theme_config || {}),
       password_version: passwordVersion,
@@ -689,8 +746,8 @@ export async function POST(request: NextRequest) {
         title: finalMusicTitle,
       },
       sections: sections || existingGift?.sections || [],
-      memories: memories || existingGift?.memories || [],
-      timeline_entries: timeline_entries || existingGift?.timeline_entries || [],
+      memories: canonicalMemories,
+      timeline_entries: canonicalTimelineEntries,
       quiz_questions: quiz_questions || existingGift?.quiz_questions || [],
       secret_messages: secret_messages || existingGift?.secret_messages || [],
       letters: letters || existingGift?.letters || [],
@@ -739,6 +796,7 @@ export async function POST(request: NextRequest) {
       event_type: event_type ?? existingGift?.event_type ?? 'Birthday',
       event_date: event_date !== undefined ? event_date : existingGift?.event_date,
       selected_theme: selected_theme ?? existingGift?.selected_theme ?? 'dreamy',
+      cover_image: canonicalCoverImage,
       theme_config: finalThemeConfig,
       password_page_config: finalPasswordPageConfig,
       expiry_page_config: finalExpiryPageConfig,
@@ -776,8 +834,8 @@ export async function POST(request: NextRequest) {
       music_title: finalMusicTitle,
       memory_wall_config: memory_wall_config !== undefined ? memory_wall_config : existingGift?.memory_wall_config,
       sections: sections || existingGift?.sections || [],
-      memories: memories || existingGift?.memories || [],
-      timeline_entries: timeline_entries || existingGift?.timeline_entries || [],
+      memories: canonicalMemories,
+      timeline_entries: canonicalTimelineEntries,
       quiz_questions: quiz_questions || existingGift?.quiz_questions || [],
       secret_messages: secret_messages || existingGift?.secret_messages || [],
       letters: letters || existingGift?.letters || [],

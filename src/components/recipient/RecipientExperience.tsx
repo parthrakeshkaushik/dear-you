@@ -23,6 +23,7 @@ import { DownloadKeepsakeModal } from './DownloadKeepsakeModal';
 import { CreateYourOwnGiftSection } from './CreateYourOwnGiftSection';
 import { Download } from 'lucide-react';
 import { getMusicTrackById } from '@/config/music-library';
+import { getVisibleRecipientSections } from '@/lib/gifts/features';
 
 interface RecipientExperienceProps {
   gift: Gift;
@@ -172,30 +173,20 @@ export function RecipientExperience({
     return Date.now() > expiryTime;
   }, [isPreview, gift.expiry_enabled, gift.expires_at]);
 
-  // Determine Enabled Sections and their sequence
+  // Determine enabled sections strictly from creator configuration, non-empty content, and display_order
   const enabledSections = useMemo(() => {
-    if (!gift.sections || gift.sections.length === 0) {
-      // Default order if sections are not customized
-      return [
-        'gift_box',
-        'celebration',
-        'memory_wall',
-        'memories',
-        'timeline',
-        'quiz',
-        'scratch_card',
-        'secret_messages',
-        'future_wishes',
-        'letters',
-        'closing',
-      ] as SectionType[];
-    }
-
-    return [...gift.sections]
-      .filter((s) => s.enabled)
-      .sort((a, b) => a.display_order - b.display_order)
-      .map((s) => s.section_type);
-  }, [gift.sections]);
+    return getVisibleRecipientSections(gift);
+  }, [
+    gift.sections,
+    gift.memories,
+    gift.timeline_entries,
+    gift.quiz_questions,
+    gift.secret_messages,
+    gift.wishes,
+    gift.letters,
+    gift.scratch_card_hidden_text,
+    gift.is_demo,
+  ]);
 
   // Clean up audio on unmount
   useEffect(() => {
@@ -533,7 +524,7 @@ export function RecipientExperience({
                   <CelebrationSection
                     recipientName={gift.recipient_name}
                     eventType={gift.event_type}
-                    wishes={gift.wishes}
+                    wishes={enabledSections.includes('future_wishes') ? gift.wishes : []}
                     cakeEnabled={true}
                   />
                 </div>

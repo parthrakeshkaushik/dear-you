@@ -1674,6 +1674,395 @@ await check('Unlocked gift session persists across multiple session checks & ref
   });
 });
 
+console.log('\n--- 18. Private Gift Photograph Upload, Anti-IDOR & Recipient Delivery Lifecycle ---');
+
+await check('Creator uploads verified PNG photograph -> saved with durable URL -> accessible only to unlocked recipient & offline ZIP', async () => {
+  // Minimal valid 1x1 PNG binary
+  const validPng = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+    'base64'
+  );
+
+  // 1. Unauthenticated upload rejected (401)
+  const unauthForm = new FormData();
+  unauthForm.append('file', new Blob([validPng], { type: 'image/png' }), 'memory.png');
+  const unauthUp = await req('/api/gifts/photo/upload', { method: 'POST', body: unauthForm });
+  assert.strictEqual(unauthUp.status, 401);
+
+  // 2. Spoofed executable disguised as .png rejected (400)
+  const badForm = new FormData();
+  badForm.append('file', new Blob([Buffer.from('MZfakeexe1234567')], { type: 'image/png' }), 'bad.png');
+  const badUp = await req('/api/gifts/photo/upload', {
+    method: 'POST',
+    headers: { Cookie: userACookie },
+    body: badForm,
+  });
+  assert.strictEqual(badUp.status, 400);
+
+  // 3. Valid PNG upload succeeds and persists in isolated/private storage
+  const goodForm = new FormData();
+  goodForm.append('file', new Blob([validPng], { type: 'image/png' }), 'sunset.png');
+  const goodUp = await req('/api/gifts/photo/upload', {
+    method: 'POST',
+    headers: { Cookie: userACookie },
+    body: goodForm,
+  });
+  assert.strictEqual(goodUp.status, 200);
+  const upData = await goodUp.json();
+  assert.ok(upData.storage_path?.startsWith('gift-photos/gift-draft-'));
+  assert.ok(upData.url?.startsWith('/api/gifts/photo/preview?path='));
+
+  // 4. User B cannot preview User A draft photo or attach it to User B gift (403)
+  const userBPreview = await req(upData.url, { headers: { Cookie: userBCookie } });
+  assert.strictEqual(userBPreview.status, 403);
+
+  const hijackRes = await req('/api/gifts', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: userBCookie },
+    body: JSON.stringify({
+      recipient_name: 'Hijack',
+      title: 'Hijack Photo',
+      slug: `hijack-photo-${Date.now()}`,
+      status: 'published',
+      memories: [{ id: 'm1', image_path: upData.url, caption: 'Stolen', display_order: 1 }],
+    }),
+  });
+  assert.strictEqual(hijackRes.status, 403);
+
+  // 5. User A publishes password-protected gift referencing uploaded photo -> canonical /api/gifts/<id>/photo URL saved!
+  const photoSlug = `photo-persist-${Date.now()}`;
+  const saveRes = await req('/api/gifts', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: userACookie },
+    body: JSON.stringify({
+      recipient_name: 'Mobile Recipient',
+      title: 'Real Stored Photograph Gift',
+      slug: photoSlug,
+      status: 'published',
+      password: 'photo-secret-pass',
+      memories: [{ id: 'm-real', image_path: upData.url, caption: 'Golden hour', display_order: 1 }],
+    }),
+  });
+  assert.strictEqual(saveRes.status, 200);
+  const { gift: savedGift } = await saveRes.json();
+  const canonicalUrl = savedGift.memories?.[0]?.image_path;
+  assert.ok(canonicalUrl?.startsWith(`/api/gifts/${savedGift.id}/photo?path=`), 'Must canonicalize to durable server photo URL (never blob:)');
+
+  // 6. Unauthenticated recipient cannot fetch photo while password gate is locked (401)
+  const lockedPhotoRes = await req(canonicalUrl);
+  assert.strictEqual(lockedPhotoRes.status, 401);
+
+  // 7. Recipient unlocks via password -> image streams cleanly across mobile/incognito with PNG magic bytes!
+  const unlockRes = await req(`/api/gifts/${photoSlug}/verify-password`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ password: 'photo-secret-pass' }),
+  });
+  assert.strictEqual(unlockRes.status, 200);
+  const recipientCookie = (unlockRes.headers.get('set-cookie') || '').split(';')[0];
+
+  const unlockedPhotoRes = await req(canonicalUrl, { headers: { Cookie: recipientCookie } });
+  assert.strictEqual(unlockedPhotoRes.status, 200);
+  assert.strictEqual(unlockedPhotoRes.headers.get('content-type'), 'image/png');
+  assert.strictEqual(unlockedPhotoRes.headers.get('x-content-type-options'), 'nosniff');
+  const streamedBytes = Buffer.from(await unlockedPhotoRes.arrayBuffer());
+  assert.deepStrictEqual(streamedBytes.subarray(0, 8), validPng.subarray(0, 8));
+
+  // 8. Offline ZIP packages the private uploaded image directly into assets/images/photo-1.png
+  const zipRes = await req(`/api/gifts/${photoSlug}/download`, { headers: { Cookie: recipientCookie } });
+  assert.strictEqual(zipRes.status, 200);
+  const zip = await JSZip.loadAsync(await zipRes.arrayBuffer());
+  const zippedImg = await zip.file('assets/images/photo-1.png')?.async('nodebuffer');
+  assert.ok(zippedImg && zippedImg.length > 0, 'Offline ZIP must embed private stored photograph');
+
+  // Clean up test gift
+  await req('/api/gifts', {
+    method: 'DELETE',
+    headers: { 'Content-Type': 'application/json', Cookie: userACookie },
+    body: JSON.stringify({ id: savedGift.id, confirm: true }),
+  });
+});
+
+console.log('\n--- 19. Creator Direct Preview Photo Parity & Legacy Blob Rescue Lifecycle ---');
+
+await check('Owner Direct Preview streams canonical photos seamlessly & rescue-photos safely upgrades legacy blob refs without changing status or captions', async () => {
+  const validPng = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+    'base64'
+  );
+  const rescueSlug = `rescue-legacy-${Date.now()}`;
+  const fakeBlobUrl = `blob:https://dear-you-wine.vercel.app/${crypto.randomUUID()}`;
+
+  // 1. Seed a published gift containing a legacy blob: URL alongside a caption/date
+  const createRes = await req('/api/gifts', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: userACookie },
+    body: JSON.stringify({
+      recipient_name: 'Legacy Rescue Recipient',
+      title: 'Preview vs Published Test',
+      slug: rescueSlug,
+      status: 'published',
+      password: 'rescue-pass-123',
+      memories: [
+        {
+          id: 'mem-legacy-1',
+          image_path: fakeBlobUrl,
+          caption: 'Original Special Caption',
+          memory_date: '2026-10-20',
+          display_order: 1,
+        },
+      ],
+    }),
+  });
+  assert.strictEqual(createRes.status, 200);
+  const { gift: seededGift } = await createRes.json();
+
+  // 2. Upload real replacement PNG as owner User A
+  const form = new FormData();
+  form.append('file', new Blob([validPng], { type: 'image/png' }), 'rescued.png');
+  form.append('giftId', seededGift.id);
+  const upRes = await req('/api/gifts/photo/upload', {
+    method: 'POST',
+    headers: { Cookie: userACookie },
+    body: form,
+  });
+  assert.strictEqual(upRes.status, 200);
+  const { storage_path } = await upRes.json();
+
+  // 3. Unauthorized User B cannot call rescue-photos on User A gift (403)
+  const unauthRescue = await req(`/api/gifts/${rescueSlug}/rescue-photos`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: userBCookie },
+    body: JSON.stringify({
+      replacements: [{ memoryId: 'mem-legacy-1', oldBlobUrl: fakeBlobUrl, storagePath: storage_path }],
+    }),
+  });
+  assert.strictEqual(unauthRescue.status, 403);
+
+  // 4. Owner rescues blob -> permanent canonical URL; caption, date, and published status remain intact
+  const rescueRes = await req(`/api/gifts/${rescueSlug}/rescue-photos`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: userACookie },
+    body: JSON.stringify({
+      replacements: [{ memoryId: 'mem-legacy-1', oldBlobUrl: fakeBlobUrl, storagePath: storage_path }],
+    }),
+  });
+  assert.strictEqual(rescueRes.status, 200);
+  const rescueJson = await rescueRes.json();
+  assert.strictEqual(rescueJson.repairedCount, 1);
+  const canonicalPhotoUrl = rescueJson.memories?.[0]?.image_path;
+  assert.ok(canonicalPhotoUrl?.startsWith(`/api/gifts/${seededGift.id}/photo?path=`));
+  assert.strictEqual(rescueJson.memories?.[0]?.caption, 'Original Special Caption');
+
+  // 5. Creator Direct Preview loads image directly with creator cookie (WITHOUT needing ?preview=true or recipient unlock cookie!)
+  const ownerPreviewPhoto = await req(canonicalPhotoUrl, { headers: { Cookie: userACookie } });
+  assert.strictEqual(ownerPreviewPhoto.status, 200);
+  assert.strictEqual(ownerPreviewPhoto.headers.get('content-type'), 'image/png');
+
+  // 6. Published recipient unlocks -> /content returns exact canonical image -> image streams HTTP 200 PNG cleanly!
+  const unlockRes = await req(`/api/gifts/${rescueSlug}/verify-password`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ password: 'rescue-pass-123' }),
+  });
+  assert.strictEqual(unlockRes.status, 200);
+  const recipientCookie = (unlockRes.headers.get('set-cookie') || '').split(';')[0];
+
+  const contentRes = await req(`/api/gifts/${rescueSlug}/content`, {
+    headers: { Cookie: recipientCookie },
+  });
+  assert.strictEqual(contentRes.status, 200);
+  const contentJson = await contentRes.json();
+  assert.strictEqual(contentJson.gift?.memories?.[0]?.image_path, canonicalPhotoUrl);
+
+  const recipientPhoto = await req(canonicalPhotoUrl, { headers: { Cookie: recipientCookie } });
+  assert.strictEqual(recipientPhoto.status, 200);
+  assert.strictEqual(recipientPhoto.headers.get('content-type'), 'image/png');
+
+  // Clean up test gift
+  await req('/api/gifts', {
+    method: 'DELETE',
+    headers: { 'Content-Type': 'application/json', Cookie: userACookie },
+    body: JSON.stringify({ id: seededGift.id, confirm: true }),
+  });
+});
+
+// -------------------------------------------------------------
+// 20. FEATURE MANAGEMENT PERSISTENCE, EMPTY GUARDS & OFFLINE PARITY (LIVE HTTP)
+// -------------------------------------------------------------
+await check('Section 20: Creator Manage Gift Features controls live recipient /content & /download HTML output without hardcoded sections', async () => {
+  const featSlug = `feature-e2e-${Date.now()}`;
+  const featurePass = 'feature-pass-999';
+
+  // 1. Create a minimal published gift with Quiz, Secret Messages, and Wishes NOT enabled
+  const createRes = await req('/api/gifts', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: userACookie },
+    body: JSON.stringify({
+      title: 'Modular Features Gift',
+      recipient_name: 'Aria',
+      slug: featSlug,
+      password: featurePass,
+      status: 'published',
+      sections: [
+        { id: '1', section_type: 'gift_box', display_order: 1, enabled: true, added: true },
+        { id: '2', section_type: 'quiz', display_order: 2, enabled: false, added: false },
+        { id: '3', section_type: 'secret_messages', display_order: 3, enabled: false, added: false },
+        { id: '4', section_type: 'future_wishes', display_order: 4, enabled: false, added: false },
+        { id: '5', section_type: 'closing', display_order: 5, enabled: true, added: true },
+      ],
+      quiz_questions: [],
+      secret_messages: [],
+      wishes: [],
+    }),
+  });
+  assert.strictEqual(createRes.status, 200);
+  const { gift: createdGift } = await createRes.json();
+
+  // Unlock recipient session
+  const unlockRes = await req(`/api/gifts/${featSlug}/verify-password`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ password: featurePass }),
+  });
+  assert.strictEqual(unlockRes.status, 200);
+  const recipientCookie = (unlockRes.headers.get('set-cookie') || '').split(';')[0];
+
+  // Confirm /content & offline ZIP index.html do NOT render Quiz, Secret Notes, or Wishes
+  const contentRes1 = await req(`/api/gifts/${featSlug}/content`, {
+    headers: { Cookie: recipientCookie },
+  });
+  assert.strictEqual(contentRes1.status, 200);
+  const contentJson1 = await contentRes1.json();
+  assert.strictEqual(contentJson1.gift.quiz_questions?.length || 0, 0);
+  assert.strictEqual(contentJson1.gift.secret_messages?.length || 0, 0);
+  assert.strictEqual(contentJson1.gift.wishes?.length || 0, 0);
+  assert.strictEqual(
+    contentJson1.gift.sections?.find((s) => s.section_type === 'quiz')?.enabled,
+    false
+  );
+
+  const JSZip = (await import('jszip')).default;
+  const dlRes1 = await req(`/api/gifts/${featSlug}/download`, {
+    headers: { Cookie: recipientCookie },
+  });
+  assert.strictEqual(dlRes1.status, 200);
+  const zip1 = await JSZip.loadAsync(await dlRes1.arrayBuffer());
+  const html1 = await zip1.file('index.html').async('string');
+  assert.strictEqual(html1.includes('How Well Do You Remember?'), false);
+  assert.strictEqual(html1.includes('Secret Notes'), false);
+  assert.strictEqual(html1.includes('Wishes For Your Days Ahead'), false);
+
+  // 2. Creator adds & custom-orders Quiz, Secret Message, and Future Wish, then republishes
+  const updateRes = await req('/api/gifts', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: userACookie },
+    body: JSON.stringify({
+      id: createdGift.id,
+      slug: featSlug,
+      status: 'published',
+      sections: [
+        { id: '1', section_type: 'secret_messages', display_order: 1, enabled: true, added: true },
+        { id: '2', section_type: 'quiz', display_order: 2, enabled: true, added: true },
+        { id: '3', section_type: 'future_wishes', display_order: 3, enabled: true, added: true },
+        { id: '4', section_type: 'gift_box', display_order: 4, enabled: true, added: true },
+        { id: '5', section_type: 'closing', display_order: 5, enabled: true, added: true },
+      ],
+      quiz_questions: [
+        {
+          id: 'q-custom-1',
+          question: 'Favorite midnight snack?',
+          display_order: 1,
+          options: [
+            { id: 'o-1', option_text: 'Maggi noodles', is_correct: true, display_order: 1 },
+            { id: 'o-2', option_text: 'Ice cream', is_correct: false, display_order: 2 },
+          ],
+        },
+      ],
+      secret_messages: [
+        {
+          id: 's-custom-1',
+          title: 'Open me on Sunday',
+          content: 'Secret cafe memory inside.',
+          reveal_type: 'tap',
+          display_order: 1,
+        },
+      ],
+      wishes: [{ id: 'w-custom-1', wish_text: 'Wishing you endless calm mornings', display_order: 1 }],
+    }),
+  });
+  assert.strictEqual(updateRes.status, 200);
+
+  const dlRes2 = await req(`/api/gifts/${featSlug}/download`, {
+    headers: { Cookie: recipientCookie },
+  });
+  assert.strictEqual(dlRes2.status, 200);
+  const zip2 = await JSZip.loadAsync(await dlRes2.arrayBuffer());
+  const html2 = await zip2.file('index.html').async('string');
+  assert.ok(html2.includes('Favorite midnight snack?'));
+  assert.ok(html2.includes('Secret cafe memory inside.'));
+  assert.ok(html2.includes('Wishing you endless calm mornings'));
+  assert.ok(
+    html2.indexOf('Secret Notes') < html2.indexOf('Tap the Gift Box'),
+    'Reordered sections must persist through publish and render in custom order'
+  );
+
+  // 3. Creator temporarily disables Quiz (keeping question data) and permanently clears Wishes -> immediately disappears from offline/recipient views!
+  const disableRes = await req('/api/gifts', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: userACookie },
+    body: JSON.stringify({
+      id: createdGift.id,
+      slug: featSlug,
+      status: 'published',
+      sections: [
+        { id: '1', section_type: 'secret_messages', display_order: 1, enabled: true, added: true },
+        { id: '2', section_type: 'quiz', display_order: 2, enabled: false, added: true },
+        { id: '3', section_type: 'future_wishes', display_order: 3, enabled: false, added: false },
+        { id: '4', section_type: 'gift_box', display_order: 4, enabled: true, added: true },
+        { id: '5', section_type: 'closing', display_order: 5, enabled: true, added: true },
+      ],
+      quiz_questions: [
+        {
+          id: 'q-custom-1',
+          question: 'Favorite midnight snack?',
+          display_order: 1,
+          options: [
+            { id: 'o-1', option_text: 'Maggi noodles', is_correct: true, display_order: 1 },
+          ],
+        },
+      ],
+      wishes: [],
+    }),
+  });
+  assert.strictEqual(disableRes.status, 200);
+
+  const contentRes3 = await req(`/api/gifts/${featSlug}/content`, {
+    headers: { Cookie: recipientCookie },
+  });
+  assert.strictEqual(contentRes3.status, 200);
+  const contentJson3 = await contentRes3.json();
+  assert.strictEqual(contentJson3.gift.quiz_questions?.length, 1, 'Temporarily disabled Quiz retains saved data');
+  assert.strictEqual(contentJson3.gift.sections?.find((s) => s.section_type === 'quiz')?.enabled, false);
+
+  const dlRes3 = await req(`/api/gifts/${featSlug}/download`, {
+    headers: { Cookie: recipientCookie },
+  });
+  assert.strictEqual(dlRes3.status, 200);
+  const zip3 = await JSZip.loadAsync(await dlRes3.arrayBuffer());
+  const html3 = await zip3.file('index.html').async('string');
+  assert.strictEqual(html3.includes('Favorite midnight snack?'), false, 'Disabled Quiz must not render');
+  assert.strictEqual(html3.includes('Wishes For Your Days Ahead'), false, 'Removed Wishes must not render');
+  assert.strictEqual(html3.includes('Secret cafe memory inside.'), true, 'Unchanged Secret Messages stay visible');
+
+  // Clean up test gift
+  await req('/api/gifts', {
+    method: 'DELETE',
+    headers: { 'Content-Type': 'application/json', Cookie: userACookie },
+    body: JSON.stringify({ id: createdGift.id, confirm: true }),
+  });
+});
+
 console.log(`\n==============================================`);
 console.log(`🔒 LIVE SECURITY REGRESSION: ${passed}/${total} checks passed.`);
 console.log(`==============================================\n`);

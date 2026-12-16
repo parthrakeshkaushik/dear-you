@@ -40,6 +40,17 @@ export function isSafeCustomStoragePath(storagePath?: string | null): boolean {
 }
 
 /**
+ * Validates custom uploaded photo storage paths so they strictly stay inside `gift-photos/<folder>/<file>`.
+ */
+export function isSafeCustomPhotoPath(storagePath?: string | null): boolean {
+  if (!storagePath || typeof storagePath !== 'string') return false;
+  if (storagePath.includes('..') || storagePath.includes('\0') || storagePath.includes('\\')) {
+    return false;
+  }
+  return /^gift-photos\/[a-zA-Z0-9_-]+\/[a-zA-Z0-9._-]+$/.test(storagePath);
+}
+
+/**
  * Validates remote asset URLs against SSRF targets (localhost, loopback, link-local metadata, private RFC1918 CIDRs).
  */
 export function isSafeRemoteAssetUrl(urlStr?: string | null): boolean {

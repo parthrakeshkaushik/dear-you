@@ -9,7 +9,7 @@ export function resolveIsolatedStorageFilePath(storagePath, rootDirName = '.priv
   if (storagePath.includes('..') || storagePath.includes('\0') || storagePath.includes('\\')) {
     return null;
   }
-  if (!/^gift-audio\/[a-zA-Z0-9_-]+\/[a-zA-Z0-9._-]+$/.test(storagePath)) {
+  if (!/^(?:gift-audio|gift-photos)\/[a-zA-Z0-9_-]+\/[a-zA-Z0-9._-]+$/.test(storagePath)) {
     return null;
   }
 

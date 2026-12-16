@@ -6,6 +6,7 @@ import { Clock, Calendar, Sparkles } from 'lucide-react';
 import { TimelineEntry } from '@/types/gift';
 import { formatDate } from '@/lib/utils';
 import { sanitizeAssetUrl } from '@/lib/security/html-escape.mjs';
+import { SafeGiftImage } from './SafeGiftImage';
 
 interface TimelineSectionProps {
   entries?: TimelineEntry[];
@@ -69,11 +70,12 @@ export function TimelineSection({ entries = [] }: TimelineSectionProps) {
 
                 {sanitizeAssetUrl(entry.image_path) && (
                   <div className="mt-4 rounded-xl overflow-hidden max-h-56 bg-black/10">
-                    <img
-                      src={sanitizeAssetUrl(entry.image_path)}
+                    <SafeGiftImage
+                      src={entry.image_path}
                       alt={entry.title}
+                      itemId={entry.id}
+                      sectionLabel="Timeline"
                       className="w-full h-full object-cover"
-                      loading="lazy"
                     />
                   </div>
                 )}

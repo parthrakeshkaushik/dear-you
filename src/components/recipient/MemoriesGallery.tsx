@@ -6,7 +6,7 @@ import { Calendar, ZoomIn } from 'lucide-react';
 import { MemoryItem } from '@/types/gift';
 import { formatDate } from '@/lib/utils';
 import { PhotoViewerModal } from './PhotoViewerModal';
-import { sanitizeAssetUrl } from '@/lib/security/html-escape.mjs';
+import { SafeGiftImage } from './SafeGiftImage';
 
 interface MemoriesGalleryProps {
   memories?: MemoryItem[];
@@ -55,11 +55,12 @@ export function MemoriesGallery({ memories = [] }: MemoriesGalleryProps) {
               >
                 {/* Photo container */}
                 <div className="relative aspect-[4/3] w-full rounded-xl overflow-hidden bg-black/10">
-                  <img
-                    src={sanitizeAssetUrl(item.image_path) || undefined}
+                  <SafeGiftImage
+                    src={item.image_path}
                     alt={item.caption || 'Memory photograph'}
+                    itemId={item.id}
+                    sectionLabel="MemoriesGallery"
                     className="w-full h-full object-cover transition-transform duration-500 group-hover:scale-105"
-                    loading="lazy"
                   />
                   <div className="absolute inset-0 bg-black/30 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center text-white">
                     <ZoomIn className="w-6 h-6 drop-shadow-sm" />

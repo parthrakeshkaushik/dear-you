@@ -33,8 +33,10 @@ import {
   AlertCircle,
   Image as ImageIcon,
   Loader2,
+  SlidersHorizontal,
 } from 'lucide-react';
 import { validateSlugFormat, normalizeSlug } from '@/lib/gifts/slug-rules';
+import { LegacyBlobPhotoRescue } from '@/components/admin/LegacyBlobPhotoRescue';
 import {
   DEFAULT_CONTENT_LIMITS,
   PlatformContentLimits,
@@ -61,12 +63,24 @@ import {
   PasswordPageConfig,
   ExpiryPageConfig,
   MusicSource,
+  GiftSection,
+  SectionType,
 } from '@/types/gift';
 import { ThemeId, CustomThemeConfig } from '@/types/theme';
 import { THEME_PRESETS } from '@/config/themes';
 import { LivePreviewPane, PreviewStateMode } from '@/components/admin/LivePreviewPane';
 import { BackgroundMusicSelector } from '@/components/admin/BackgroundMusicSelector';
 import { PlatformThemeToggle } from '@/components/common/PlatformThemeToggle';
+import { ManageGiftFeaturesPanel } from '@/components/admin/ManageGiftFeaturesPanel';
+import {
+  MemoryQuizEditor,
+  SecretMessagesEditor,
+  FutureWishesEditor,
+} from '@/components/admin/editors/FeatureContentEditors';
+import {
+  createDefaultNewGiftSections,
+  resolveGiftSections,
+} from '@/lib/gifts/features';
 
 interface WizardPageConfig {
   step: number;
@@ -237,20 +251,55 @@ function GiftBuilderInner() {
     },
   ]);
 
-  // Page 4: Interactive Celebrations & Features
-  const [enabledFeatures, setEnabledFeatures] = useState<Record<string, boolean>>({
-    gift_box: true,
-    celebration: true,
-    memory_wall: true,
-    memories: true,
-    timeline: true,
-    quiz: true,
-    scratch_card: true,
-    secret_messages: true,
-    future_wishes: true,
-    letters: true,
-    music: true,
-  });
+  // Page 4 & Central Feature Management: Explicit modular gift sections
+  const [featureSections, setFeatureSections] = useState<GiftSection[]>(() =>
+    createDefaultNewGiftSections()
+  );
+  const [showFeatureManager, setShowFeatureManager] = useState(false);
+  const [previewSectionOverride, setPreviewSectionOverride] = useState<string | null>(null);
+
+  const isSectionActive = useCallback(
+    (type: SectionType) =>
+      featureSections.some((s) => s.section_type === type && s.added !== false && s.enabled),
+    [featureSections]
+  );
+
+  const setFeatureFlag = useCallback((type: SectionType, active: boolean) => {
+    setFeatureSections((prev) => {
+      const existing = prev.find((s) => s.section_type === type);
+      if (existing) {
+        return prev.map((s) =>
+          s.section_type === type
+            ? { ...s, added: active ? true : s.added !== false, enabled: active }
+            : s
+        );
+      }
+      return [
+        ...prev,
+        {
+          id: String(prev.length + 1),
+          section_type: type,
+          display_order: prev.length + 1,
+          enabled: active,
+          added: true,
+        },
+      ];
+    });
+  }, []);
+
+  const handleRemoveFeatureContent = useCallback((sectionType: SectionType) => {
+    if (sectionType === 'quiz') setQuizQuestions([]);
+    else if (sectionType === 'secret_messages') setSecretMessages([]);
+    else if (sectionType === 'future_wishes') setWishes([]);
+    else if (sectionType === 'timeline') setTimelineEntries([]);
+    else if (sectionType === 'letters') setLetters([]);
+    else if (sectionType === 'music') {
+      setMusicEnabled(false);
+      setMusicSource('none');
+      setMusicUrl(undefined);
+      setMusicTitle(undefined);
+    }
+  }, []);
 
   // Dedicated Per-Gift Background Music State
   const [musicSource, setMusicSource] = useState<MusicSource>('library');
@@ -266,12 +315,9 @@ function GiftBuilderInner() {
   const [musicTitle, setMusicTitle] = useState<string | undefined>('Gentle Moments');
   const [isAudioUploading, setIsAudioUploading] = useState(false);
   const [hasAudioUploadError, setHasAudioUploadError] = useState(false);
+  const [isPhotoUploading, setIsPhotoUploading] = useState(false);
 
-  const [wishes, setWishes] = useState<string[]>([
-    'May you keep chasing wonders with that fearless smile.',
-    'Wishing you cozy rainy afternoons with your favourite books.',
-    'May our conversations always feel like coming home.',
-  ]);
+  const [wishes, setWishes] = useState<string[]>([]);
 
   const [timelineEntries, setTimelineEntries] = useState<TimelineEntry[]>([
     {
@@ -290,29 +336,9 @@ function GiftBuilderInner() {
     },
   ]);
 
-  const [quizQuestions, setQuizQuestions] = useState<QuizQuestion[]>([
-    {
-      id: 'q1',
-      question: 'Where did we take our very first photo together?',
-      display_order: 1,
-      options: [
-        { id: 'qo1', option_text: 'Rooftop Cafe', is_correct: true, display_order: 1 },
-        { id: 'qo2', option_text: 'Metro Station', is_correct: false, display_order: 2 },
-        { id: 'qo3', option_text: 'Botanical Gardens', is_correct: false, display_order: 3 },
-        { id: 'qo4', option_text: 'Bookstore', is_correct: false, display_order: 4 },
-      ],
-    },
-  ]);
+  const [quizQuestions, setQuizQuestions] = useState<QuizQuestion[]>([]);
 
-  const [secretMessages, setSecretMessages] = useState<SecretMessage[]>([
-    {
-      id: 's1',
-      title: 'Tap to unlock a confession from that winter evening...',
-      content: 'I knew you were special the very second you laughed at my terrible jokes.',
-      reveal_type: 'tap',
-      display_order: 1,
-    },
-  ]);
+  const [secretMessages, setSecretMessages] = useState<SecretMessage[]>([]);
 
   // Page 5: Letters & Farewell
   const [letters, setLetters] = useState<GiftLetter[]>([
@@ -369,7 +395,8 @@ function GiftBuilderInner() {
   const [slugMessage, setSlugMessage] = useState<string>('');
 
   // Active section mapping for live preview
-  const activeSectionId = WIZARD_PAGES[currentStep - 1]?.previewSectionId || 'welcome';
+  const activeSectionId =
+    previewSectionOverride || WIZARD_PAGES[currentStep - 1]?.previewSectionId || 'welcome';
 
   // Bidirectional Page Synchronisation: When preview scrolls, sync wizard navigation
   const handlePreviewSectionVisible = useCallback((sectionId: string) => {
@@ -433,6 +460,9 @@ function GiftBuilderInner() {
     setMusicTitle('Gentle Moments');
     setIsAudioUploading(false);
     setHasAudioUploadError(false);
+    setFeatureSections(createDefaultNewGiftSections());
+    setShowFeatureManager(false);
+    setPreviewSectionOverride(null);
     setCurrentStep(1);
   };
 
@@ -462,8 +492,27 @@ function GiftBuilderInner() {
     return null;
   };
 
-  // Upload handler for memories with 15-photo maximum enforcement
-  const handlePhotoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  // Helper to upload a selected photo directly to private Supabase Storage via server endpoint
+  const uploadPhotoFileToCloud = async (file: File): Promise<string> => {
+    const formData = new FormData();
+    formData.append('file', file);
+    if (draftId) {
+      formData.append('giftId', draftId);
+    }
+
+    const res = await fetch('/api/gifts/photo/upload', {
+      method: 'POST',
+      body: formData,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.url) {
+      throw new Error(data.error || `Failed to upload "${file.name}".`);
+    }
+    return data.url;
+  };
+
+  // Upload handler for memories with durable cloud persistence & 15-photo enforcement
+  const handlePhotoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
     if (!files || files.length === 0) return;
 
@@ -495,23 +544,55 @@ function GiftBuilderInner() {
     if (validFiles.length > remainingPhotoSlots) {
       filesToAccept = validFiles.slice(0, remainingPhotoSlots);
       setPhotoUploadNotice(
-        `You selected ${validFiles.length} photos, but only ${remainingPhotoSlots} slot(s) remain (maximum ${maxPhotos} photos). We added the first ${remainingPhotoSlots}. Please remove existing photos to add more.`
+        `You selected ${validFiles.length} photos, but only ${remainingPhotoSlots} slot(s) remain (maximum ${maxPhotos} photos). Uploading the first ${remainingPhotoSlots}.`
       );
+    } else {
+      setPhotoUploadNotice(`Uploading ${filesToAccept.length} photograph(s) securely...`);
     }
 
-    const newMemories: MemoryItem[] = filesToAccept.map((file, idx) => ({
-      id: `mem-${Date.now()}-${idx}`,
-      image_path: URL.createObjectURL(file),
-      caption: file.name.replace(/\.[^/.]+$/, '').replace(/[-_]/g, ' '),
-      memory_date: new Date().toISOString().split('T')[0],
-      display_order: memories.length + idx + 1,
-      frame_style: 'polaroid',
-      frame_size: 'medium',
-      rotation: idx % 2 === 0 ? -2.5 : 2.5,
-    }));
-
-    setMemories([...memories, ...newMemories]);
     e.target.value = '';
+    setIsPhotoUploading(true);
+
+    const uploadedMemories: MemoryItem[] = [];
+    const failedNames: string[] = [];
+
+    for (let idx = 0; idx < filesToAccept.length; idx++) {
+      const file = filesToAccept[idx];
+      try {
+        setPhotoUploadNotice(
+          `Uploading photograph ${idx + 1} of ${filesToAccept.length} (${file.name})...`
+        );
+        const durableUrl = await uploadPhotoFileToCloud(file);
+        uploadedMemories.push({
+          id: `mem-${Date.now()}-${idx}`,
+          image_path: durableUrl,
+          caption: file.name.replace(/\.[^/.]+$/, '').replace(/[-_]/g, ' '),
+          memory_date: new Date().toISOString().split('T')[0],
+          display_order: memories.length + uploadedMemories.length + 1,
+          frame_style: 'polaroid',
+          frame_size: 'medium',
+          rotation: idx % 2 === 0 ? -2.5 : 2.5,
+        });
+      } catch (err: any) {
+        failedNames.push(`${file.name} (${err?.message || 'upload failed'})`);
+      }
+    }
+
+    if (uploadedMemories.length > 0) {
+      setMemories((prev) => [...prev, ...uploadedMemories]);
+    }
+
+    setIsPhotoUploading(false);
+    if (failedNames.length > 0) {
+      setPhotoUploadNotice(
+        `Could not upload: ${failedNames.join('; ')}. Successfully saved ${uploadedMemories.length} photo(s).`
+      );
+    } else if (uploadedMemories.length > 0) {
+      setPhotoUploadNotice(
+        `Uploaded ${uploadedMemories.length} photograph(s) to cloud storage.`
+      );
+      setTimeout(() => setPhotoUploadNotice(null), 3500);
+    }
   };
 
   // Replace an existing photo in-place (does NOT consume an additional photo slot)
@@ -520,7 +601,7 @@ function GiftBuilderInner() {
     replaceFileInputRef.current?.click();
   };
 
-  const handleReplacePhoto = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleReplacePhoto = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
     const targetIdx = replacingIndexRef.current;
     if (!files || files.length === 0 || targetIdx === null || targetIdx === undefined) return;
@@ -534,20 +615,27 @@ function GiftBuilderInner() {
       return;
     }
 
-    const newUrl = URL.createObjectURL(file);
-    const updated = [...memories];
-    if (updated[targetIdx]) {
-      updated[targetIdx] = {
-        ...updated[targetIdx],
-        image_path: newUrl,
-      };
-      setMemories(updated);
-      setPhotoUploadNotice('Photo replaced successfully without consuming an extra slot.');
-      setTimeout(() => setPhotoUploadNotice(null), 3500);
-    }
-
-    replacingIndexRef.current = null;
     e.target.value = '';
+    setIsPhotoUploading(true);
+    setPhotoUploadNotice(`Uploading replacement photograph (${file.name})...`);
+
+    try {
+      const durableUrl = await uploadPhotoFileToCloud(file);
+      setMemories((prev) =>
+        prev.map((item, idx) =>
+          idx === targetIdx ? { ...item, image_path: durableUrl } : item
+        )
+      );
+      setPhotoUploadNotice('Photo uploaded and replaced securely.');
+      setTimeout(() => setPhotoUploadNotice(null), 3500);
+    } catch (uploadErr: any) {
+      setPhotoUploadNotice(
+        uploadErr?.message || 'Failed to upload replacement photograph. Existing entry kept intact.'
+      );
+    } finally {
+      setIsPhotoUploading(false);
+      replacingIndexRef.current = null;
+    }
   };
 
   // Remove photo (frees up a slot)
@@ -643,19 +731,15 @@ function GiftBuilderInner() {
       layout_mode: wallLayoutMode,
       enable_hanging_effect: true,
     },
-    sections: [
-      { id: '1', section_type: 'gift_box', display_order: 1, enabled: enabledFeatures.gift_box ?? true },
-      { id: '2', section_type: 'celebration', display_order: 2, enabled: enabledFeatures.celebration ?? true },
-      { id: '3', section_type: 'memory_wall', display_order: 3, enabled: (enabledFeatures.memory_wall ?? true) && (wallLayoutMode === 'both' || wallLayoutMode === 'auto') },
-      { id: '4', section_type: 'memories', display_order: 4, enabled: (enabledFeatures.memories ?? true) && (wallLayoutMode === 'both' || wallLayoutMode === 'manual') },
-      { id: '5', section_type: 'timeline', display_order: 5, enabled: enabledFeatures.timeline ?? true },
-      { id: '6', section_type: 'quiz', display_order: 6, enabled: enabledFeatures.quiz ?? true },
-      { id: '7', section_type: 'scratch_card', display_order: 7, enabled: enabledFeatures.scratch_card ?? true },
-      { id: '8', section_type: 'secret_messages', display_order: 8, enabled: enabledFeatures.secret_messages ?? true },
-      { id: '9', section_type: 'future_wishes', display_order: 9, enabled: enabledFeatures.future_wishes ?? true },
-      { id: '10', section_type: 'letters', display_order: 10, enabled: enabledFeatures.letters ?? true },
-      { id: '11', section_type: 'closing', display_order: 11, enabled: enabledFeatures.closing ?? true },
-    ],
+    sections: featureSections.map((sec) => {
+      if (sec.section_type === 'memory_wall') {
+        return { ...sec, enabled: sec.enabled && (wallLayoutMode === 'both' || wallLayoutMode === 'auto') };
+      }
+      if (sec.section_type === 'memories') {
+        return { ...sec, enabled: sec.enabled && (wallLayoutMode === 'both' || wallLayoutMode === 'manual') };
+      }
+      return sec;
+    }),
     memories,
     timeline_entries: timelineEntries,
     quiz_questions: quizQuestions,
@@ -707,12 +791,13 @@ function GiftBuilderInner() {
             if (g.theme_config) setCustomTheme(g.theme_config);
             setGiftBoxMessage(g.gift_box_message || '');
             setScratchCardHiddenText(g.scratch_card_hidden_text || '');
-            if (g.memories && g.memories.length > 0) setMemories(g.memories);
-            if (g.timeline_entries && g.timeline_entries.length > 0) setTimelineEntries(g.timeline_entries);
-            if (g.quiz_questions && g.quiz_questions.length > 0) setQuizQuestions(g.quiz_questions);
-            if (g.secret_messages && g.secret_messages.length > 0) setSecretMessages(g.secret_messages);
-            if (g.letters && g.letters.length > 0) setLetters(g.letters);
-            if (g.wishes && g.wishes.length > 0) setWishes(g.wishes.map((w: any) => w.wish_text));
+            setFeatureSections(resolveGiftSections(g));
+            if (Array.isArray(g.memories)) setMemories(g.memories);
+            if (Array.isArray(g.timeline_entries)) setTimelineEntries(g.timeline_entries);
+            if (Array.isArray(g.quiz_questions)) setQuizQuestions(g.quiz_questions);
+            if (Array.isArray(g.secret_messages)) setSecretMessages(g.secret_messages);
+            if (Array.isArray(g.letters)) setLetters(g.letters);
+            if (Array.isArray(g.wishes)) setWishes(g.wishes.map((w: any) => (typeof w === 'string' ? w : w.wish_text)));
             setClosingMessage(g.closing_message || '');
             setPasswordHint(g.password_hint || '');
             setExpiryEnabled(!!g.expiry_enabled);
@@ -862,19 +947,15 @@ function GiftBuilderInner() {
           music_url: musicEnabled && musicSource !== 'none' ? musicUrl : undefined,
           music_title: musicEnabled && musicSource !== 'none' ? musicTitle : undefined,
           memory_wall_config: { layout_mode: wallLayoutMode, enable_hanging_effect: true },
-          sections: [
-            { id: '1', section_type: 'gift_box', display_order: 1, enabled: enabledFeatures.gift_box ?? true },
-            { id: '2', section_type: 'celebration', display_order: 2, enabled: enabledFeatures.celebration ?? true },
-            { id: '3', section_type: 'memory_wall', display_order: 3, enabled: (enabledFeatures.memory_wall ?? true) && (wallLayoutMode === 'both' || wallLayoutMode === 'auto') },
-            { id: '4', section_type: 'memories', display_order: 4, enabled: (enabledFeatures.memories ?? true) && (wallLayoutMode === 'both' || wallLayoutMode === 'manual') },
-            { id: '5', section_type: 'timeline', display_order: 5, enabled: enabledFeatures.timeline ?? true },
-            { id: '6', section_type: 'quiz', display_order: 6, enabled: enabledFeatures.quiz ?? true },
-            { id: '7', section_type: 'scratch_card', display_order: 7, enabled: enabledFeatures.scratch_card ?? true },
-            { id: '8', section_type: 'secret_messages', display_order: 8, enabled: enabledFeatures.secret_messages ?? true },
-            { id: '9', section_type: 'future_wishes', display_order: 9, enabled: enabledFeatures.future_wishes ?? true },
-            { id: '10', section_type: 'letters', display_order: 10, enabled: enabledFeatures.letters ?? true },
-            { id: '11', section_type: 'closing', display_order: 11, enabled: enabledFeatures.closing ?? true },
-          ],
+          sections: featureSections.map((sec) => {
+            if (sec.section_type === 'memory_wall') {
+              return { ...sec, enabled: sec.enabled && (wallLayoutMode === 'both' || wallLayoutMode === 'auto') };
+            }
+            if (sec.section_type === 'memories') {
+              return { ...sec, enabled: sec.enabled && (wallLayoutMode === 'both' || wallLayoutMode === 'manual') };
+            }
+            return sec;
+          }),
           memories,
           timeline_entries: timelineEntries,
           quiz_questions: quizQuestions,
@@ -957,7 +1038,7 @@ function GiftBuilderInner() {
       expiryTimezone,
       expiryHeading,
       expiryMessage,
-      enabledFeatures,
+      featureSections,
       wallLayoutMode,
       memories,
       timelineEntries,
@@ -1036,7 +1117,7 @@ function GiftBuilderInner() {
     secretMessages,
     letters,
     wishes,
-    enabledFeatures,
+    featureSections,
     musicEnabled,
     musicSource,
     libraryTrackId,
@@ -1122,6 +1203,11 @@ function GiftBuilderInner() {
 
     if (slugStatus === 'checking') {
       setPublishError('Please wait a moment while we verify URL slug availability.');
+      return;
+    }
+
+    if (isPhotoUploading) {
+      setPublishError('Please wait for photograph uploads to complete before publishing.');
       return;
     }
 
@@ -1279,6 +1365,7 @@ function GiftBuilderInner() {
     if (g.theme_config) setCustomTheme(g.theme_config);
     if (g.gift_box_message !== undefined) setGiftBoxMessage(g.gift_box_message);
     if (g.scratch_card_hidden_text !== undefined) setScratchCardHiddenText(g.scratch_card_hidden_text);
+    setFeatureSections(resolveGiftSections(g));
     if (Array.isArray(g.memories)) setMemories(g.memories);
     if (Array.isArray(g.timeline_entries)) setTimelineEntries(g.timeline_entries);
     if (Array.isArray(g.quiz_questions)) setQuizQuestions(g.quiz_questions);
@@ -1305,6 +1392,12 @@ function GiftBuilderInner() {
 
   return (
     <div className="space-y-6">
+      <LegacyBlobPhotoRescue
+        giftId={draftId}
+        giftSlug={slug}
+        memories={memories}
+        onRepairedMemories={(updated) => setMemories(updated)}
+      />
       {localRecoveryDraft && (
         <div className="p-4 rounded-2xl border border-amber-300/70 bg-amber-50 dark:bg-amber-950/40 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="text-xs space-y-0.5">
@@ -1764,12 +1857,31 @@ function GiftBuilderInner() {
 
             {/* Quick Step Jump Tabs with Exact Page Names */}
             <div className="mt-4 flex items-center gap-1.5 overflow-x-auto pb-1 text-[11px] font-medium text-platform-muted scrollbar-none">
+              <button
+                type="button"
+                onClick={() => setShowFeatureManager((prev) => !prev)}
+                className={`px-3 py-1.5 rounded-lg shrink-0 transition-all cursor-pointer flex items-center gap-1.5 border ${
+                  showFeatureManager
+                    ? 'bg-platform-violet text-white border-platform-violet font-semibold shadow-xs'
+                    : 'bg-platform-violet/10 border-platform-violet/25 hover:bg-platform-violet/15 text-platform-violet font-semibold'
+                }`}
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5" />
+                <span>Manage Gift Features</span>
+                <span className="px-1.5 py-0.2 rounded-full bg-white/25 text-[10px] font-mono">
+                  {featureSections.filter((s) => s.added !== false && s.enabled).length}
+                </span>
+              </button>
               {WIZARD_PAGES.map((page) => (
                 <button
                   key={page.step}
-                  onClick={() => setCurrentStep(page.step)}
+                  onClick={() => {
+                    setShowFeatureManager(false);
+                    setPreviewSectionOverride(null);
+                    setCurrentStep(page.step);
+                  }}
                   className={`px-3 py-1.5 rounded-lg shrink-0 transition-all cursor-pointer flex items-center gap-1.5 ${
-                    currentStep === page.step
+                    !showFeatureManager && currentStep === page.step
                       ? 'bg-platform-btnBg text-platform-btnText font-semibold shadow-xs'
                       : 'hover:bg-platform-hover text-platform-text'
                   }`}
@@ -1783,7 +1895,41 @@ function GiftBuilderInner() {
             </div>
           </div>
 
-          {/* Active Step Form Card */}
+          {showFeatureManager ? (
+            <ManageGiftFeaturesPanel
+              sections={featureSections}
+              onUpdateSections={setFeatureSections}
+              onJumpToEditorStep={(step, previewSecId) => {
+                setShowFeatureManager(false);
+                setActiveExperience('gift_journey');
+                setPreviewStateMode('unlocked');
+                setCurrentStep(step);
+                if (previewSecId) setPreviewSectionOverride(previewSecId);
+              }}
+              onPreviewSection={(previewSecId) => {
+                setPreviewStateMode('unlocked');
+                setPreviewSectionOverride(previewSecId);
+              }}
+              onRemoveFeatureContent={handleRemoveFeatureContent}
+              quizQuestions={quizQuestions}
+              onChangeQuizQuestions={setQuizQuestions}
+              secretMessages={secretMessages}
+              onChangeSecretMessages={setSecretMessages}
+              wishes={wishes}
+              onChangeWishes={setWishes}
+              contentCounts={{
+                memories: `${memories.length} photo${memories.length === 1 ? '' : 's'}`,
+                memory_wall: `${memories.length} photo${memories.length === 1 ? '' : 's'}`,
+                timeline: `${timelineEntries.length} milestone${timelineEntries.length === 1 ? '' : 's'}`,
+                quiz: `${quizQuestions.length} question${quizQuestions.length === 1 ? '' : 's'}`,
+                secret_messages: `${secretMessages.length} note${secretMessages.length === 1 ? '' : 's'}`,
+                future_wishes: `${wishes.length} wish${wishes.length === 1 ? '' : 'es'}`,
+                letters: `${letters.length} letter${letters.length === 1 ? '' : 's'}`,
+                music: musicEnabled && musicSource !== 'none' ? musicTitle || 'Active' : 'Disabled',
+              }}
+            />
+          ) : (
+          /* Active Step Form Card */
           <div className="bg-platform-card p-6 sm:p-8 rounded-3xl border border-platform-border shadow-xs">
             {/* PAGE 1: Cover & Welcome */}
             {currentStep === 1 && (
@@ -2145,19 +2291,25 @@ function GiftBuilderInner() {
 
                   <button
                     type="button"
-                    disabled={isPhotoLimitReached}
+                    disabled={isPhotoLimitReached || isPhotoUploading}
                     onClick={() => fileInputRef.current?.click()}
                     className={`w-full py-4 px-6 rounded-2xl border-2 border-dashed transition-colors flex flex-col items-center justify-center gap-2 group ${
-                      isPhotoLimitReached
+                      isPhotoLimitReached || isPhotoUploading
                         ? 'border-stone-200 bg-stone-50 cursor-not-allowed opacity-60'
                         : 'border-purple-200 hover:border-platform-violet bg-purple-50/50 hover:bg-purple-50 cursor-pointer'
                     }`}
                   >
                     <div className="w-10 h-10 rounded-full bg-platform-violet/10 text-platform-violet flex items-center justify-center group-hover:scale-105 transition-transform">
-                      <Upload className="w-5 h-5" />
+                      {isPhotoUploading ? (
+                        <Loader2 className="w-5 h-5 animate-spin" />
+                      ) : (
+                        <Upload className="w-5 h-5" />
+                      )}
                     </div>
                     <span className="text-xs font-semibold text-platform-text">
-                      {isPhotoLimitReached
+                      {isPhotoUploading
+                        ? 'Uploading Photographs to Cloud Storage...'
+                        : isPhotoLimitReached
                         ? 'Maximum Photo Limit Reached (15 Photos)'
                         : 'Upload Photos for the Memory Wall'}
                     </span>
@@ -2183,6 +2335,11 @@ function GiftBuilderInner() {
                           className="w-20 h-20 rounded-xl object-cover shrink-0 border border-black/10 bg-black/5"
                         />
                         <div className="flex-1 space-y-2">
+                          {photo.image_path?.startsWith('blob:') && (
+                            <p className="text-[11px] font-medium text-amber-700 bg-amber-50 border border-amber-200/80 rounded-lg px-2.5 py-1.5 leading-snug">
+                              Temporary local photo — click Replace (↻) to upload this image permanently so mobile &amp; other devices can load it.
+                            </p>
+                          )}
                           <input
                             type="text"
                             value={photo.caption || ''}
@@ -2323,10 +2480,10 @@ function GiftBuilderInner() {
                       setLoopEnabled(config.loop_enabled);
                       setMusicUrl(config.music_url);
                       setMusicTitle(config.music_title);
-                      setEnabledFeatures((prev) => ({
-                        ...prev,
-                        music: config.music_enabled && config.music_source !== 'none',
-                      }));
+                      setFeatureFlag(
+                        'music',
+                        config.music_enabled && config.music_source !== 'none'
+                      );
                     }}
                     onUploadStateChange={(uploading, hasErr) => {
                       setIsAudioUploading(uploading);
@@ -2334,58 +2491,122 @@ function GiftBuilderInner() {
                     }}
                   />
 
-                  {/* Cake & Wishes */}
-                  <div>
-                    <label className="block text-xs font-semibold text-platform-text mb-1.5">
-                      Celebration Wishes & Cake Message
-                    </label>
-                    <div className="space-y-3">
-                      {wishes.map((w, idx) => (
-                        <div key={idx} className="space-y-1">
-                          <div className="flex items-center gap-2">
-                            <input
-                              type="text"
-                              value={w}
-                              onChange={(e) => {
-                                const nextVal = e.target.value;
-                                const max = contentLimits.fields.individualWish.maxWords;
-                                if (
-                                  contentLimits.fields.individualWish.enabled &&
-                                  countWords(nextVal) > max &&
-                                  countWords(nextVal) > countWords(w)
-                                ) {
-                                  return;
-                                }
-                                const updated = [...wishes];
-                                updated[idx] = nextVal;
-                                setWishes(updated);
-                              }}
-                              className="flex-1 px-3 py-2 rounded-xl border border-black/10 text-xs focus:ring-2 focus:ring-platform-violet/40 focus:outline-none"
-                            />
-                            <button
-                              type="button"
-                              onClick={() => setWishes(wishes.filter((_, i) => i !== idx))}
-                              className="p-1.5 text-stone-400 hover:text-rose-600 cursor-pointer"
-                              title="Delete wish"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          </div>
-                          <WordLimitIndicator
-                            text={w}
-                            maxWords={contentLimits.fields.individualWish.maxWords}
-                            enabled={contentLimits.fields.individualWish.enabled}
-                            showFeedbackText={false}
-                          />
-                        </div>
-                      ))}
+                  {/* Modular Interactive Modules (Cake Wishes, Memory Quiz, Secret Messages) */}
+                  <div className="p-4 rounded-2xl border border-platform-border bg-platform-cardSubtle space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h3 className="text-xs font-semibold text-platform-text">
+                          Interactive Modules & Personal Notes
+                        </h3>
+                        <p className="text-[11px] text-platform-muted">
+                          Enable or edit Celebration Wishes, Memory Quiz, and Secret Messages, or open Manage Gift Features to control all 12 sections.
+                        </p>
+                      </div>
                       <button
                         type="button"
-                        onClick={() => setWishes([...wishes, 'Another sweet wish for you!'])}
-                        className="text-xs text-platform-violet hover:underline inline-flex items-center gap-1 font-semibold cursor-pointer"
+                        onClick={() => setShowFeatureManager(true)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-platform-violet/10 text-platform-violet border border-platform-violet/20 text-xs font-semibold hover:bg-platform-violet/15 transition-colors cursor-pointer"
                       >
-                        <Plus className="w-3.5 h-3.5" /> Add Another Wish
+                        <SlidersHorizontal className="w-3.5 h-3.5" />
+                        <span>Manage All Features</span>
                       </button>
+                    </div>
+
+                    {/* Birthday Cake Toggle */}
+                    <div className="flex items-center justify-between p-3 rounded-xl border border-platform-border bg-platform-card">
+                      <div>
+                        <span className="text-xs font-semibold text-platform-text">Birthday Cake & Candle Blowing</span>
+                        <p className="text-[11px] text-platform-muted">Interactive celebration centerpiece on Page 4.</p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setFeatureFlag('celebration', !isSectionActive('celebration'))}
+                        className={`px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer transition-colors ${
+                          isSectionActive('celebration')
+                            ? 'bg-emerald-600 text-white'
+                            : 'bg-platform-hover text-platform-muted'
+                        }`}
+                      >
+                        {isSectionActive('celebration') ? 'Enabled' : 'Add / Enable'}
+                      </button>
+                    </div>
+
+                    {/* Future Wishes */}
+                    <div className="p-3 rounded-xl border border-platform-border bg-platform-card space-y-3">
+                      <div className="flex items-center justify-between">
+                        <div>
+                          <span className="text-xs font-semibold text-platform-text">
+                            Future Wishes ({wishes.length})
+                          </span>
+                          <p className="text-[11px] text-platform-muted">Shown only when enabled and contains at least one wish.</p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setFeatureFlag('future_wishes', !isSectionActive('future_wishes'))}
+                          className={`px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer transition-colors ${
+                            isSectionActive('future_wishes')
+                              ? 'bg-emerald-600 text-white'
+                              : 'bg-platform-hover text-platform-muted'
+                          }`}
+                        >
+                          {isSectionActive('future_wishes') ? 'Enabled' : 'Add / Enable'}
+                        </button>
+                      </div>
+                      {isSectionActive('future_wishes') && (
+                        <FutureWishesEditor wishes={wishes} onChange={setWishes} />
+                      )}
+                    </div>
+
+                    {/* Memory Quiz */}
+                    <div className="p-3 rounded-xl border border-platform-border bg-platform-card space-y-3">
+                      <div className="flex items-center justify-between">
+                        <div>
+                          <span className="text-xs font-semibold text-platform-text">
+                            Memory Quiz ({quizQuestions.length})
+                          </span>
+                          <p className="text-[11px] text-platform-muted">Add trivia questions, answer choices, and correct answers.</p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setFeatureFlag('quiz', !isSectionActive('quiz'))}
+                          className={`px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer transition-colors ${
+                            isSectionActive('quiz')
+                              ? 'bg-emerald-600 text-white'
+                              : 'bg-platform-hover text-platform-muted'
+                          }`}
+                        >
+                          {isSectionActive('quiz') ? 'Enabled' : 'Add / Enable'}
+                        </button>
+                      </div>
+                      {isSectionActive('quiz') && (
+                        <MemoryQuizEditor questions={quizQuestions} onChange={setQuizQuestions} />
+                      )}
+                    </div>
+
+                    {/* Secret Messages */}
+                    <div className="p-3 rounded-xl border border-platform-border bg-platform-card space-y-3">
+                      <div className="flex items-center justify-between">
+                        <div>
+                          <span className="text-xs font-semibold text-platform-text">
+                            Secret Messages ({secretMessages.length})
+                          </span>
+                          <p className="text-[11px] text-platform-muted">Tap-to-reveal notes with custom reveal prompts.</p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setFeatureFlag('secret_messages', !isSectionActive('secret_messages'))}
+                          className={`px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer transition-colors ${
+                            isSectionActive('secret_messages')
+                              ? 'bg-emerald-600 text-white'
+                              : 'bg-platform-hover text-platform-muted'
+                          }`}
+                        >
+                          {isSectionActive('secret_messages') ? 'Enabled' : 'Add / Enable'}
+                        </button>
+                      </div>
+                      {isSectionActive('secret_messages') && (
+                        <SecretMessagesEditor messages={secretMessages} onChange={setSecretMessages} />
+                      )}
                     </div>
                   </div>
 
@@ -2657,6 +2878,7 @@ function GiftBuilderInner() {
                       onClick={handlePublish}
                       disabled={
                         isPublishing ||
+                        isPhotoUploading ||
                         isAudioUploading ||
                         hasAudioUploadError ||
                         !recipientName ||
@@ -2673,6 +2895,8 @@ function GiftBuilderInner() {
                       <span>
                         {isPublishing
                           ? 'Publishing Gift...'
+                          : isPhotoUploading
+                          ? 'Uploading Photographs...'
                           : isAudioUploading
                           ? 'Uploading Audio...'
                           : 'Publish Gift Now'}
@@ -2714,6 +2938,7 @@ function GiftBuilderInner() {
               )}
             </div>
           </div>
+          )}
           </>
         )}
 

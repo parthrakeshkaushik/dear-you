@@ -5752,6 +5752,220 @@ test('access-control, change-password, session-check, and RecipientExperience en
   );
 });
 
+// -------------------------------------------------------------
+// 63. PRIVATE PHOTOGRAPH UPLOAD, CANONICAL PATHS & MOBILE DELIVERY TESTS
+// -------------------------------------------------------------
+console.log('\n--- 63. Private Photograph Upload, Canonical Paths & Mobile Delivery Tests ---');
+
+test('Gift Builder uploads photographs via server endpoint and never saves new blob: URLs', () => {
+  const builderCode = fs.readFileSync('src/app/admin/create/page.tsx', 'utf8');
+  const photoUploadCode = fs.readFileSync('src/app/api/gifts/photo/upload/route.ts', 'utf8');
+  const photoStreamCode = fs.readFileSync('src/app/api/gifts/[slug]/photo/route.ts', 'utf8');
+  const safeImgCode = fs.readFileSync('src/components/recipient/SafeGiftImage.tsx', 'utf8');
+  const wallCode = fs.readFileSync('src/components/recipient/MemoryWall.tsx', 'utf8');
+  const galleryCode = fs.readFileSync('src/components/recipient/MemoriesGallery.tsx', 'utf8');
+
+  assert.strictEqual(
+    !builderCode.includes('URL.createObjectURL(file)') &&
+      builderCode.includes('/api/gifts/photo/upload') &&
+      builderCode.includes('isPhotoUploading'),
+    true,
+    'Gift Builder must persist photographs to private storage via /api/gifts/photo/upload instead of ephemeral blob: URLs'
+  );
+  assert.strictEqual(
+    photoUploadCode.includes('detectImageMagicBytes') &&
+      photoUploadCode.includes("from('gifts')"),
+    true,
+    'POST /api/gifts/photo/upload must validate magic bytes and store in private gifts bucket'
+  );
+  assert.strictEqual(
+    photoStreamCode.includes('verifyPhotoReferencedByGift') &&
+      photoStreamCode.includes('verifyRecipientToken') &&
+      photoStreamCode.includes("export const dynamic = 'force-dynamic'"),
+    true,
+    'GET /api/gifts/[slug]/photo must verify recipient session and gift-scoped photo ownership'
+  );
+  assert.strictEqual(
+    safeImgCode.includes('loading = \'eager\'') &&
+      safeImgCode.includes('decoding="async"') &&
+      safeImgCode.includes('onError={handleError}') &&
+      wallCode.includes('<SafeGiftImage') &&
+      galleryCode.includes('<SafeGiftImage'),
+    true,
+    'Recipient galleries must use SafeGiftImage with eager mobile decoding and graceful fallback handling'
+  );
+});
+
+// -------------------------------------------------------------
+// 64. PREVIEW-TO-PUBLISHED PARITY & BLOB RESCUE INVARIANT TESTS
+// -------------------------------------------------------------
+console.log('\n--- 64. Preview-to-Published Parity & Blob Rescue Invariant Tests ---');
+
+test('Direct Preview, /content, and /photo routes share unified resolution and auto-rescue legacy blob URLs', () => {
+  const previewPageCode = fs.readFileSync('src/app/g/[slug]/preview/page.tsx', 'utf8');
+  const contentApiCode = fs.readFileSync('src/app/api/gifts/[slug]/content/route.ts', 'utf8');
+  const photoApiCode = fs.readFileSync('src/app/api/gifts/[slug]/photo/route.ts', 'utf8');
+  const rescueApiCode = fs.readFileSync('src/app/api/gifts/[slug]/rescue-photos/route.ts', 'utf8');
+
+  assert.strictEqual(
+    previewPageCode.includes('LegacyBlobPhotoRescue') &&
+      previewPageCode.includes("export const dynamic = 'force-dynamic'"),
+    true,
+    'Creator Direct Preview must run dynamically and mount LegacyBlobPhotoRescue'
+  );
+  assert.strictEqual(
+    contentApiCode.includes('getGiftWithChildCollections(slug)'),
+    true,
+    '/api/gifts/[slug]/content must fetch the exact same collection structure as Direct Preview'
+  );
+  assert.strictEqual(
+    photoApiCode.includes('await isAuthorizedPreviewUser(request, gift.owner_id)'),
+    true,
+    '/api/gifts/[slug]/photo must authorize authenticated gift owners seamlessly for Direct Preview'
+  );
+  assert.strictEqual(
+    rescueApiCode.includes('requireGiftOwnership') &&
+      rescueApiCode.includes('verifyPhotoStoragePathOwnership'),
+    true,
+    'rescue-photos API must enforce strict ownership on gift and uploaded storage paths'
+  );
+});
+
+// -------------------------------------------------------------
+// 65. DATA-DRIVEN FEATURE MANAGEMENT, ORDER, EMPTY GUARDS & LEGACY BACKFILL TESTS
+// -------------------------------------------------------------
+console.log('\n--- 65. Data-Driven Feature Management, Order, Empty Guards & Legacy Backfill Tests ---');
+
+await asyncTest('features.ts runtime enforces non-empty guards, disable/restore retention, custom ordering, and legacy backfill', async () => {
+  const ts = await import('typescript');
+  const vm = await import('node:vm');
+
+  const featuresSrc = fs.readFileSync('src/lib/gifts/features.ts', 'utf8');
+  const transpiled = ts.default.transpileModule(featuresSrc, {
+    compilerOptions: {
+      module: ts.default.ModuleKind.CommonJS,
+      target: ts.default.ScriptTarget.ES2020,
+      esModuleInterop: true,
+    },
+  }).outputText;
+
+  const mod = { exports: {} };
+  vm.runInNewContext(transpiled, { exports: mod.exports, module: mod });
+  const {
+    GIFT_FEATURE_CATALOG,
+    createDefaultNewGiftSections,
+    resolveGiftSections,
+    getVisibleRecipientSections,
+    getFeatureStatus,
+  } = mod.exports;
+
+  // 1. Brand-new gift defaults do NOT auto-enable Quiz, Secret Messages, or Future Wishes
+  const starter = createDefaultNewGiftSections();
+  assert.strictEqual(GIFT_FEATURE_CATALOG.length, 12);
+  const starterQuiz = starter.find((s) => s.section_type === 'quiz');
+  const starterSecrets = starter.find((s) => s.section_type === 'secret_messages');
+  const starterWishes = starter.find((s) => s.section_type === 'future_wishes');
+  assert.strictEqual(getFeatureStatus(starterQuiz), 'available');
+  assert.strictEqual(getFeatureStatus(starterSecrets), 'available');
+  assert.strictEqual(getFeatureStatus(starterWishes), 'available');
+
+  // 2. Empty gift with default starter sections hides Quiz/Secrets/Wishes/Memories/Letters cleanly
+  const newGift = {
+    sections: starter,
+    memories: [],
+    timeline_entries: [],
+    quiz_questions: [],
+    secret_messages: [],
+    wishes: [],
+    letters: [],
+  };
+  const visibleNew = getVisibleRecipientSections(newGift);
+  assert.strictEqual(visibleNew.includes('quiz'), false);
+  assert.strictEqual(visibleNew.includes('secret_messages'), false);
+  assert.strictEqual(visibleNew.includes('future_wishes'), false);
+  assert.strictEqual(visibleNew.includes('memories'), false);
+  assert.strictEqual(visibleNew.includes('gift_box'), true);
+  assert.strictEqual(visibleNew.includes('closing'), true);
+
+  // 3. Even if content exists in DB, disabling a feature hides it while retaining content, and re-enabling restores it
+  const giftWithSavedQuiz = {
+    ...newGift,
+    quiz_questions: [{ id: 'q1', question: 'Q?', display_order: 1, options: [{ id: 'o1', option_text: 'A', is_correct: true, display_order: 1 }] }],
+    secret_messages: [{ id: 's1', title: 'Secret', content: 'Reveal', reveal_type: 'tap', display_order: 1 }],
+    wishes: [{ id: 'w1', wish_text: 'Stay happy', display_order: 1 }],
+    sections: starter.map((s) =>
+      s.section_type === 'quiz'
+        ? { ...s, added: true, enabled: false, display_order: 2 } // Temporarily disabled!
+        : s.section_type === 'secret_messages'
+          ? { ...s, added: true, enabled: true, display_order: 1 } // Enabled & moved before gift_box!
+          : s.section_type === 'future_wishes'
+            ? { ...s, added: false, enabled: false } // Permanently removed
+            : s.section_type === 'gift_box'
+              ? { ...s, display_order: 5 }
+              : s
+    ),
+  };
+  const visibleCustom = getVisibleRecipientSections(giftWithSavedQuiz);
+  assert.strictEqual(visibleCustom.includes('quiz'), false, 'Disabled quiz must not render');
+  assert.strictEqual(visibleCustom.includes('future_wishes'), false, 'Removed wishes must not render');
+  assert.strictEqual(visibleCustom.includes('secret_messages'), true, 'Enabled secret_messages must render');
+  assert.ok(
+    visibleCustom.indexOf('secret_messages') < visibleCustom.indexOf('gift_box'),
+    'Custom display_order must control rendered section order'
+  );
+
+  // 4. Legacy gift without sections resolves deterministically from actual saved content (Tanu/demo parity)
+  const legacyGift = {
+    memories: [{ id: 'm1', image_path: '/a.jpg', caption: 'Hi', display_order: 1 }],
+    quiz_questions: [{ id: 'q1', question: 'Q?', display_order: 1, options: [] }],
+    secret_messages: [],
+    wishes: [{ id: 'w1', wish_text: 'Wish', display_order: 1 }],
+  };
+  const resolvedLegacy = resolveGiftSections(legacyGift);
+  assert.strictEqual(resolvedLegacy.find((s) => s.section_type === 'quiz')?.enabled, true);
+  assert.strictEqual(resolvedLegacy.find((s) => s.section_type === 'secret_messages')?.enabled, false);
+  assert.strictEqual(resolvedLegacy.find((s) => s.section_type === 'future_wishes')?.enabled, true);
+});
+
+test('Feature Management UI, RecipientExperience, Offline ZIP generator, and SQL migration are integrated cleanly', () => {
+  const createPage = fs.readFileSync('src/app/admin/create/page.tsx', 'utf8');
+  const managerPanel = fs.readFileSync('src/components/admin/ManageGiftFeaturesPanel.tsx', 'utf8');
+  const editorsCode = fs.readFileSync('src/components/admin/editors/FeatureContentEditors.tsx', 'utf8');
+  const recipientCode = fs.readFileSync('src/components/recipient/RecipientExperience.tsx', 'utf8');
+  const offlineGenCode = fs.readFileSync('src/lib/download/generate-offline-card.ts', 'utf8');
+  const migrationSql = fs.readFileSync('supabase/migrations/20261217000001_explicit_feature_sections_migration.sql', 'utf8');
+
+  assert.strictEqual(
+    createPage.includes('ManageGiftFeaturesPanel') &&
+      createPage.includes('createDefaultNewGiftSections') &&
+      createPage.includes('useState<QuizQuestion[]>([])') &&
+      createPage.includes('useState<SecretMessage[]>([])') &&
+      createPage.includes('useState<string[]>([])'),
+    true,
+    'New gift builder must mount ManageGiftFeaturesPanel and default Quiz/Secrets/Wishes to empty arrays'
+  );
+  assert.strictEqual(
+    managerPanel.includes('MemoryQuizEditor') &&
+      managerPanel.includes('SecretMessagesEditor') &&
+      managerPanel.includes('FutureWishesEditor') &&
+      editorsCode.includes('export function MemoryQuizEditor'),
+    true,
+    'ManageGiftFeaturesPanel must wire full content editors for Quiz, Secret Messages, and Future Wishes'
+  );
+  assert.strictEqual(
+    recipientCode.includes('getVisibleRecipientSections(gift)') &&
+      offlineGenCode.includes('getVisibleRecipientSections(gift)'),
+    true,
+    'Both RecipientExperience and offline ZIP HTML export must render only getVisibleRecipientSections(gift)'
+  );
+  assert.strictEqual(
+    migrationSql.includes("WHERE g.theme_config->'sections' IS NULL") &&
+      migrationSql.includes("jsonb_array_length(COALESCE(g.theme_config->'sections', '[]'::jsonb)) = 0"),
+    true,
+    'Legacy SQL migration must backfill existing cards only when sections array is absent or empty'
+  );
+});
+
 console.log(`\n==============================================`);
 console.log(`🎉 TEST SUMMARY: ${passedTests}/${totalTests} tests passed.`);
 console.log(`==============================================\n`);

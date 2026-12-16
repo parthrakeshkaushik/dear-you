@@ -139,6 +139,7 @@ export interface GiftSection {
   section_type: SectionType;
   display_order: number;
   enabled: boolean;
+  added?: boolean;
   section_config?: Record<string, any>;
 }
 

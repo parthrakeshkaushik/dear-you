@@ -2,9 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { verifyRecipientToken, getRecipientCookieName } from '@/lib/auth/recipient-session';
 import { isAuthorizedPreviewUser } from '@/lib/auth/roles';
 import { checkGiftExpiry } from '@/lib/expiry';
-import { MOCK_GIFTS } from '@/lib/mock-data';
-import { createAdminClient } from '@/lib/supabase/admin';
-import { unpackDatabaseGift } from '@/lib/gifts/access-control';
+import { getGiftWithChildCollections } from '@/lib/gifts/fetch-gift';
 import { isCreatorSuspended } from '@/lib/gifts/creator-status';
 import { evaluateRecipientGiftAccess } from '@/lib/gifts/recipient-access';
 
@@ -14,27 +12,7 @@ export async function GET(
 ) {
   try {
     const { slug } = params;
-    let gift = null;
-
-    try {
-      const supabaseAdmin = createAdminClient();
-      const { data: dbGift } = await supabaseAdmin
-        .from('gifts')
-        .select('*')
-        .eq('slug', slug)
-        .maybeSingle();
-
-      if (dbGift) {
-        gift = unpackDatabaseGift(dbGift);
-        MOCK_GIFTS[slug] = gift;
-      }
-    } catch (dbErr) {
-      console.warn('Content gift db lookup note:', dbErr);
-    }
-
-    if (!gift) {
-      gift = MOCK_GIFTS[slug];
-    }
+    const gift = await getGiftWithChildCollections(slug);
 
     if (!gift) {
       return NextResponse.json({ error: 'Gift not found' }, { status: 404 });

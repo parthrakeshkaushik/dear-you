@@ -21,6 +21,11 @@ import {
 } from '@/lib/security/file-security.mjs';
 import { validateAudioBufferMagicBytes } from '@/lib/audio/audio-utils';
 import { loadCustomAudioBuffer } from '@/lib/audio/audio-storage-server';
+import {
+  extractPhotoStoragePath,
+  loadPrivatePhotoBuffer,
+  verifyPhotoReferencedByGift,
+} from '@/lib/photos/photo-storage-server';
 import { Gift } from '@/types/gift';
 import { getMusicTrackById, DEFAULT_LIBRARY_TRACK } from '@/config/music-library';
 import { consumeDistributedRateLimit, getClientIp } from '@/lib/security/rate-limiter';
@@ -325,12 +330,25 @@ async function handleGiftDownload(
       }
     }
 
-    // B. Package Memories & Photos
+    // B. Package Memories & Photos (Private storage or verified external asset)
     if (Array.isArray(gift.memories) && gift.memories.length > 0) {
       for (let i = 0; i < gift.memories.length; i++) {
         const memory = gift.memories[i];
         if (memory?.image_path) {
-          const photoAsset = await fetchAssetBuffer(memory.image_path, baseOrigin, 'image');
+          let photoAsset: { buffer: Buffer; contentType: string; ext: string } | null = null;
+          const privatePhotoPath = extractPhotoStoragePath(memory.image_path);
+          if (privatePhotoPath && verifyPhotoReferencedByGift(gift, privatePhotoPath)) {
+            const loaded = await loadPrivatePhotoBuffer(privatePhotoPath);
+            if (loaded) {
+              photoAsset = {
+                buffer: loaded.buffer,
+                contentType: loaded.mimeType,
+                ext: loaded.ext,
+              };
+            }
+          } else {
+            photoAsset = await fetchAssetBuffer(memory.image_path, baseOrigin, 'image');
+          }
           if (photoAsset) {
             const fileName = `photo-${i + 1}.${photoAsset.ext}`;
             zip.file(`assets/images/${fileName}`, photoAsset.buffer);
