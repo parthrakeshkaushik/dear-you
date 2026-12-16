@@ -4859,13 +4859,15 @@ test('Object-level ownership guards protect audio attachments, duplicates, and d
     'verifyRecipientToken and session-check must bind recipient sessions strictly to both giftId and slug'
   );
 
-  // Session-check must unpack theme_config.password_version and check moderation/suspension
+  // Session-check must unpack reconciled password_version and check moderation/suspension
   assert.strictEqual(
-    accessControlCode.includes('password_version: row.password_version ?? themeConfig.password_version ?? 1') &&
+    accessControlCode.includes('row.password_version ?? themeConfig.password_version ?? 1') &&
+    accessControlCode.includes('Math.max(Number(row.password_version), Number(themeConfig.password_version), 1)') &&
     sessionCheckCode.includes('unpackDatabaseGift') &&
+    sessionCheckCode.includes('password_version') &&
     sessionCheckCode.includes('isCreatorSuspended'),
     true,
-    'session-check must unpack theme_config.password_version and enforce creator/moderation state'
+    'session-check must reconcile column and theme_config.password_version and enforce creator/moderation state'
   );
 
   // Developer PATCH endpoints must return 404 when resource does not exist; audit logs validate IDs
@@ -5684,6 +5686,69 @@ test('Gift Builder and POST /api/gifts preserve published status during autosave
       recipientPageCode.includes('heading={accessEval.heading}'),
     true,
     '/g/[slug] must use evaluateRecipientGiftAccess to distinguish draft, paused, archived, and suspended states'
+  );
+});
+
+// -------------------------------------------------------------
+// 62. RECIPIENT SESSION PERSISTENCE, 24H TTL & PASSWORD_VERSION PARITY TESTS
+// -------------------------------------------------------------
+console.log('\n--- 62. Recipient Session Persistence, 24h TTL & Password Version Parity Tests ---');
+
+import {
+  createRecipientToken,
+  verifyRecipientToken,
+  getRecipientSessionTtlSeconds,
+  RECIPIENT_SESSION_DEFAULT_TTL_SECONDS,
+  RECIPIENT_SESSION_MAX_LIFETIME_SECONDS,
+} from '../src/lib/auth/recipient-session.ts';
+
+await asyncTest('Recipient tokens default to 24h, support sliding renewal within 7d hard cap, and enforce password_version', async () => {
+  assert.strictEqual(RECIPIENT_SESSION_DEFAULT_TTL_SECONDS, 86400);
+  assert.strictEqual(getRecipientSessionTtlSeconds(), 86400);
+
+  const token = await createRecipientToken('gift-pv-1', 'tannu-test', 45);
+  const validRes = await verifyRecipientToken(token, 'gift-pv-1', 45, 'tannu-test');
+  assert.strictEqual(validRes.valid, true);
+  assert.strictEqual(validRes.shouldRefresh, false);
+
+  // Mismatched password_version (simulating password change) must immediately revoke
+  const revokedRes = await verifyRecipientToken(token, 'gift-pv-1', 46, 'tannu-test');
+  assert.strictEqual(revokedRes.valid, false);
+  assert.strictEqual(revokedRes.passwordRevoked, true);
+
+  // Session started > 7 days ago must fail even on verification (cannot extend infinitely)
+  const staleAuthTime = Math.floor(Date.now() / 1000) - RECIPIENT_SESSION_MAX_LIFETIME_SECONDS - 60;
+  const cappedToken = await createRecipientToken('gift-pv-1', 'tannu-test', 45, staleAuthTime);
+  const expiredCapRes = await verifyRecipientToken(cappedToken, 'gift-pv-1', 45, 'tannu-test');
+  assert.strictEqual(expiredCapRes.valid, false);
+});
+
+test('access-control, change-password, session-check, and RecipientExperience enforce password_version parity', () => {
+  const accessControlCode = fs.readFileSync('src/lib/gifts/access-control.ts', 'utf8');
+  const changePwdCode = fs.readFileSync('src/app/api/gifts/[slug]/change-password/route.ts', 'utf8');
+  const sessionCheckCode = fs.readFileSync('src/app/api/gifts/[slug]/session-check/route.ts', 'utf8');
+  const expCode = fs.readFileSync('src/components/recipient/RecipientExperience.tsx', 'utf8');
+
+  assert.strictEqual(
+    accessControlCode.includes('Math.max(Number(row.password_version), Number(themeConfig.password_version), 1)'),
+    true,
+    'unpackDatabaseGift must reconcile divergent column vs theme_config.password_version'
+  );
+  assert.strictEqual(
+    changePwdCode.includes('password_version: nextVersion') &&
+      changePwdCode.includes('runSchemaResilientGiftMutation'),
+    true,
+    'change-password route must persist top-level password_version column alongside theme_config'
+  );
+  assert.strictEqual(
+    sessionCheckCode.includes('Cache-Control') && sessionCheckCode.includes('password_version'),
+    true,
+    'session-check route must select password_version and emit Cache-Control: no-store'
+  );
+  assert.strictEqual(
+    expCode.includes("cache: 'no-store'") && expCode.includes('30000'),
+    true,
+    'RecipientExperience session check must bypass caches and avoid aggressive 5s polling'
   );
 });
 

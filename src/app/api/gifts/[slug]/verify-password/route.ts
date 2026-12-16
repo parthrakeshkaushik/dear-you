@@ -8,7 +8,11 @@ import {
 import { readBoundedJsonBody } from '@/lib/security/request-guards';
 import { validateSlugParam, verifyGiftPasswordSchema } from '@/lib/security/query-validation';
 import { verifyPassword } from '@/lib/auth/password';
-import { createRecipientToken, getRecipientCookieName } from '@/lib/auth/recipient-session';
+import {
+  createRecipientToken,
+  getRecipientCookieName,
+  getRecipientSessionTtlSeconds,
+} from '@/lib/auth/recipient-session';
 import { checkGiftExpiry } from '@/lib/expiry';
 import { MOCK_GIFTS } from '@/lib/mock-data';
 import { createAdminClient } from '@/lib/supabase/admin';
@@ -185,12 +189,14 @@ export async function POST(
     // Success: reset rate limit and issue JWT session cookie bound to current password_version
     resetRateLimit(rateLimitKey);
     const passwordVersion = gift.password_version || 1;
+    const ttlSeconds = getRecipientSessionTtlSeconds();
     const token = await createRecipientToken(gift.id, gift.slug, passwordVersion);
 
     const response = NextResponse.json({
       success: true,
       message: 'Access granted',
       passwordVersion,
+      sessionTtlSeconds: ttlSeconds,
     });
 
     const cookieName = getRecipientCookieName(slug);
@@ -199,8 +205,9 @@ export async function POST(
       secure: process.env.NODE_ENV === 'production',
       sameSite: 'lax',
       path: '/',
-      maxAge: 60 * 60 * 24 * 7, // 7 days (revoked immediately on password change)
+      maxAge: ttlSeconds, // 24 hours by default (configurable), revoked immediately on password change
     });
+    response.headers.set('Cache-Control', 'no-store, no-cache, must-revalidate');
 
     return response;
   } catch (error: any) {

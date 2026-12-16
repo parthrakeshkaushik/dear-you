@@ -207,33 +207,57 @@ export function RecipientExperience({
     };
   }, []);
 
-  // Periodic heartbeat session check to detect creator password updates in real-time
+  // Respect server-validated recipient session without aggressive inactivity locking;
+  // periodically check for genuine password revocation, moderation pause, or expiry.
   // PREVIEW ARCHITECTURE: Creator preview NEVER validates against recipient access sessions
   useEffect(() => {
     if (isPreview || !isUnlocked) return;
 
     const checkSession = async () => {
       try {
-        const res = await fetch(`/api/gifts/${gift.slug}/session-check`);
+        const res = await fetch(`/api/gifts/${gift.slug}/session-check`, {
+          cache: 'no-store',
+          credentials: 'same-origin',
+        });
         if (res.status === 401) {
           const data = await res.json().catch(() => ({}));
-          // Immediately revoke unlocked view and return to password gate
-          setIsUnlocked(false);
+          if (data.passwordRevoked || data.requiresPassword) {
+            // Immediately revoke unlocked view and return to password gate with clear explanation
+            setIsUnlocked(false);
+            if (audioRef.current) {
+              audioRef.current.pause();
+              setPlaybackStatus('paused');
+            }
+            setRevocationNotice(
+              data.message ||
+                'Your viewing session has expired. Please enter the password again to continue.'
+            );
+          }
+        } else if (res.status === 423 || res.status === 410) {
+          // Gift was intentionally paused/suspended or expired on the server
           if (audioRef.current) {
             audioRef.current.pause();
             setPlaybackStatus('paused');
           }
-          setRevocationNotice(
-            data.message || 'The card password has been updated. Please enter the new password to continue.'
-          );
+          window.location.reload();
         }
       } catch {
-        // Network non-blocking
+        // Temporary network blips must never lock out an active recipient
       }
     };
 
-    const interval = setInterval(checkSession, 5000);
-    return () => clearInterval(interval);
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        void checkSession();
+      }
+    };
+
+    const interval = setInterval(checkSession, 30000);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      clearInterval(interval);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
   }, [isPreview, isUnlocked, gift.slug]);
 
   // Play / Pause toggle
@@ -340,7 +364,10 @@ export function RecipientExperience({
 
       // Immediately fetch full unlocked gift content using the newly set HttpOnly session cookie
       try {
-        const contentRes = await fetch(`/api/gifts/${gift.slug}/content`);
+        const contentRes = await fetch(`/api/gifts/${gift.slug}/content`, {
+          cache: 'no-store',
+          credentials: 'same-origin',
+        });
         if (contentRes.ok) {
           const contentData = await contentRes.json();
           if (contentData.gift) {

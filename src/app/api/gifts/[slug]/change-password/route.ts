@@ -4,6 +4,7 @@ import { hashPassword } from '@/lib/auth/password';
 import { MOCK_GIFTS } from '@/lib/mock-data';
 import { createAdminClient } from '@/lib/supabase/admin';
 import { requireGiftOwnership } from '@/lib/gifts/access-control';
+import { buildSchemaFilteredPayload, runSchemaResilientGiftMutation } from '@/lib/gifts/db-write';
 
 /**
  * POST /api/gifts/[slug]/change-password
@@ -47,8 +48,13 @@ export async function POST(
     // 1. Hash the new password securely
     const newHash = await hashPassword(new_password.trim());
 
-    // 2. Increment password_version
-    const nextVersion = (gift.password_version || 1) + 1;
+    // 2. Monotonically increment canonical password_version across both column & JSONB config
+    const currentVersion = Math.max(
+      Number(gift.password_version || 1),
+      Number((gift.theme_config as any)?.password_version || 1),
+      1
+    );
+    const nextVersion = currentVersion + 1;
 
     // 3. Update in-memory repository if cached
     if (MOCK_GIFTS[slug]) {
@@ -74,27 +80,31 @@ export async function POST(
       MOCK_GIFTS['demo-gift'].password_hint = nextHint;
     }
 
-    // 4. Update Supabase database safely
+    // 4. Update Supabase database safely (sync both top-level password_version column and theme_config)
     try {
       const supabaseAdmin = createAdminClient();
       const updatedThemeConfig = {
         ...(gift.theme_config || {}),
         password_version: nextVersion,
       };
-      let query = supabaseAdmin
-        .from('gifts')
-        .update({
-          password_hash: newHash,
-          password_hint: nextHint || null,
-          theme_config: updatedThemeConfig,
-          updated_at: new Date().toISOString(),
-        })
-        .eq('id', gift.id);
+      const updatePayload: Record<string, any> = {
+        password_hash: newHash,
+        password_hint: nextHint || null,
+        password_version: nextVersion,
+        theme_config: updatedThemeConfig,
+        updated_at: new Date().toISOString(),
+      };
+      await runSchemaResilientGiftMutation(async (stripped) => {
+        let query = supabaseAdmin
+          .from('gifts')
+          .update(buildSchemaFilteredPayload(updatePayload, stripped))
+          .eq('id', gift.id);
 
-      if (!ownership.user.isDeveloper) {
-        query = query.eq('owner_id', ownership.user.userId);
-      }
-      await query;
+        if (!ownership.user.isDeveloper) {
+          query = query.eq('owner_id', ownership.user.userId);
+        }
+        return await query;
+      });
     } catch (dbErr) {
       console.warn('Database password update note:', dbErr);
     }

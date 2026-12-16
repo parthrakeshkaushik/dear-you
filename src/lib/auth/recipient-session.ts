@@ -51,6 +51,17 @@ async function getRecipientJwtSecret(): Promise<Uint8Array | null> {
   return null;
 }
 
+export const RECIPIENT_SESSION_DEFAULT_TTL_SECONDS = 60 * 60 * 24; // 24 hours
+export const RECIPIENT_SESSION_MAX_LIFETIME_SECONDS = 60 * 60 * 24 * 7; // 7-day hard upper bound
+
+export function getRecipientSessionTtlSeconds(): number {
+  const raw = Number(process.env.RECIPIENT_SESSION_TTL_SECONDS);
+  if (Number.isFinite(raw) && raw >= 300 && raw <= RECIPIENT_SESSION_MAX_LIFETIME_SECONDS) {
+    return Math.floor(raw);
+  }
+  return RECIPIENT_SESSION_DEFAULT_TTL_SECONDS;
+}
+
 const COOKIE_NAME_PREFIX = 'dy_gift_session_';
 
 export interface RecipientJWTPayload {
@@ -58,6 +69,7 @@ export interface RecipientJWTPayload {
   slug: string;
   password_version: number;
   purpose: string;
+  auth_time?: number;
   jti: string;
   iat: number;
   exp: number;
@@ -70,25 +82,36 @@ export interface RecipientJWTPayload {
 export async function createRecipientToken(
   giftId: string,
   slug: string,
-  passwordVersion: number = 1
+  passwordVersion: number = 1,
+  authTimeSeconds?: number
 ): Promise<string> {
   const secret = await getRecipientJwtSecret();
   if (!secret) {
     throw new Error('Recipient JWT secret is not configured.');
   }
   const jti = crypto.randomUUID();
+  const nowSec = Math.floor(Date.now() / 1000);
+  const ttlSec = getRecipientSessionTtlSeconds();
+  const anchorAuthTime =
+    typeof authTimeSeconds === 'number' && Number.isFinite(authTimeSeconds)
+      ? Math.floor(authTimeSeconds)
+      : nowSec;
+  const hardCapExp = anchorAuthTime + RECIPIENT_SESSION_MAX_LIFETIME_SECONDS;
+  const expSec = Math.min(nowSec + ttlSec, hardCapExp);
+
   return await new SignJWT({
     giftId,
     slug,
     password_version: Number(passwordVersion || 1),
     purpose: RECIPIENT_JWT_PURPOSE,
+    auth_time: anchorAuthTime,
   })
     .setProtectedHeader({ alg: 'HS256' })
     .setIssuer(RECIPIENT_JWT_ISSUER)
     .setAudience(RECIPIENT_JWT_AUDIENCE)
     .setJti(jti)
-    .setIssuedAt()
-    .setExpirationTime('7d') // Valid for 7 days unless revoked by password change
+    .setIssuedAt(nowSec)
+    .setExpirationTime(expSec)
     .sign(secret);
 }
 
@@ -101,7 +124,12 @@ export async function verifyRecipientToken(
   expectedGiftId: string,
   expectedPasswordVersion: number = 1,
   expectedSlug?: string
-): Promise<{ valid: boolean; passwordRevoked?: boolean }> {
+): Promise<{
+  valid: boolean;
+  passwordRevoked?: boolean;
+  shouldRefresh?: boolean;
+  authTime?: number;
+}> {
   if (!token || typeof token !== 'string' || token.trim().length === 0) {
     return { valid: false };
   }
@@ -128,6 +156,15 @@ export async function verifyRecipientToken(
       return { valid: false };
     }
 
+    const nowSec = Math.floor(Date.now() / 1000);
+    const authTime =
+      typeof (payload as any).auth_time === 'number'
+        ? (payload as any).auth_time
+        : Number(payload.iat || nowSec);
+    if (nowSec > authTime + RECIPIENT_SESSION_MAX_LIFETIME_SECONDS) {
+      return { valid: false };
+    }
+
     const tokenVersion = Number((payload as any).password_version || 1);
     const currentVersion = Number(expectedPasswordVersion || 1);
 
@@ -135,7 +172,16 @@ export async function verifyRecipientToken(
       return { valid: false, passwordRevoked: true };
     }
 
-    return { valid: true };
+    const ttlSec = getRecipientSessionTtlSeconds();
+    const expSec = Number(payload.exp || 0);
+    const remainingSec = expSec - nowSec;
+    const hardCapRemaining = authTime + RECIPIENT_SESSION_MAX_LIFETIME_SECONDS - nowSec;
+    const shouldRefresh =
+      remainingSec < Math.floor(ttlSec / 2) &&
+      hardCapRemaining > 60 &&
+      remainingSec < hardCapRemaining - 30;
+
+    return { valid: true, shouldRefresh, authTime };
   } catch {
     return { valid: false };
   }

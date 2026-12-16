@@ -36,7 +36,12 @@ export function unpackDatabaseGift(row: any): Gift {
     secret_messages: themeConfig.secret_messages || row.secret_messages || [],
     letters: themeConfig.letters || row.letters || [],
     wishes: themeConfig.wishes || row.wishes || [],
-    password_version: row.password_version ?? themeConfig.password_version ?? 1,
+    // Reconcile top-level password_version column and theme_config.password_version monotonically
+    // so separate endpoints never issue and verify tokens against divergent version numbers.
+    password_version:
+      row.password_version != null && themeConfig.password_version != null
+        ? Math.max(Number(row.password_version), Number(themeConfig.password_version), 1)
+        : row.password_version ?? themeConfig.password_version ?? 1,
     password_page_config: row.password_page_config || themeConfig.password_page,
     expiry_page_config: row.expiry_page_config || themeConfig.expiry_page,
   };

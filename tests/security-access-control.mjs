@@ -1584,6 +1584,96 @@ await check('Publish -> Edit (partial/autosave/media) -> Republish -> Hint toggl
   });
 });
 
+console.log('\n--- 17. Live Recipient Session Persistence & Password Version Sync Tests ---');
+
+await check('Unlocked gift session persists across multiple session checks & refreshes, and revokes cleanly after password change', async () => {
+  const sessSlug = `sess-persist-${Date.now()}`;
+
+  const createRes = await req('/api/gifts', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: userACookie },
+    body: JSON.stringify({
+      recipient_name: 'Session Persist Recipient',
+      title: 'Session Stay Unlocked Test',
+      slug: sessSlug,
+      status: 'published',
+      password: 'initial-password-1',
+      password_hint: 'Initial clue',
+    }),
+  });
+  assert.strictEqual(createRes.status, 200);
+  const { gift: created } = await createRes.json();
+  const giftId = created.id;
+
+  // Unlock as recipient
+  const verifyRes = await req(`/api/gifts/${sessSlug}/verify-password`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ password: 'initial-password-1' }),
+  });
+  assert.strictEqual(verifyRes.status, 200);
+  const setCookieHeader = verifyRes.headers.get('set-cookie') || '';
+  const sessionCookie = setCookieHeader.split(';')[0];
+  assert.ok(sessionCookie.includes(`dy_gift_session_${sessSlug}=`));
+
+  // Repeated session checks and SSR page refreshes stay unlocked with same passwordVersion
+  for (let i = 0; i < 3; i++) {
+    const checkRes = await req(`/api/gifts/${sessSlug}/session-check`, {
+      headers: { Cookie: sessionCookie },
+    });
+    assert.strictEqual(checkRes.status, 200, 'Active recipient session must remain valid on repeated checks');
+    const checkJson = await checkRes.json();
+    assert.strictEqual(checkJson.valid, true);
+    assert.strictEqual(checkJson.passwordVersion, 1);
+
+    const refreshRes = await req(`/g/${sessSlug}`, {
+      headers: { Cookie: sessionCookie },
+    });
+    assert.strictEqual(refreshRes.status, 200);
+  }
+
+  // Creator changes password -> version increments consistently in column + theme_config -> old session revoked immediately!
+  const changeRes = await req(`/api/gifts/${sessSlug}/change-password`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: userACookie },
+    body: JSON.stringify({ new_password: 'updated-password-2', password_hint: 'Updated clue' }),
+  });
+  assert.strictEqual(changeRes.status, 200);
+  const changeJson = await changeRes.json();
+  assert.strictEqual(changeJson.passwordVersion, 2);
+
+  const revokedCheckRes = await req(`/api/gifts/${sessSlug}/session-check`, {
+    headers: { Cookie: sessionCookie },
+  });
+  assert.strictEqual(revokedCheckRes.status, 401);
+  const revokedJson = await revokedCheckRes.json();
+  assert.strictEqual(revokedJson.passwordRevoked, true);
+
+  // Unlock with new password -> subsequent session checks must succeed at passwordVersion: 2 (never drift/mismatch!)
+  const reVerifyRes = await req(`/api/gifts/${sessSlug}/verify-password`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ password: 'updated-password-2' }),
+  });
+  assert.strictEqual(reVerifyRes.status, 200);
+  const newCookie = (reVerifyRes.headers.get('set-cookie') || '').split(';')[0];
+
+  const newCheckRes = await req(`/api/gifts/${sessSlug}/session-check`, {
+    headers: { Cookie: newCookie },
+  });
+  assert.strictEqual(newCheckRes.status, 200);
+  const newCheckJson = await newCheckRes.json();
+  assert.strictEqual(newCheckJson.valid, true);
+  assert.strictEqual(newCheckJson.passwordVersion, 2);
+
+  // Clean up test gift
+  await req('/api/gifts', {
+    method: 'DELETE',
+    headers: { 'Content-Type': 'application/json', Cookie: userACookie },
+    body: JSON.stringify({ id: giftId, confirm: true }),
+  });
+});
+
 console.log(`\n==============================================`);
 console.log(`🔒 LIVE SECURITY REGRESSION: ${passed}/${total} checks passed.`);
 console.log(`==============================================\n`);
